@@ -1,0 +1,62 @@
+name: Build PS3xPAD - T4 Nova Lite
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # This workflow intentionally targets a runner that ALREADY has a
+    # compatible Cell SDK build environment. alpha001 is not a PSL1GHT project.
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify build environment
+        shell: bash
+        run: |
+          set -e
+          echo "CELL_SDK=${CELL_SDK:-<unset>}"
+          command -v ppu-lv2-gcc
+          command -v scetool
+          test -n "${CELL_SDK:-}" || {
+            echo "ERROR: CELL_SDK is not set. This PS3xPAD alpha source cannot be built with PSL1GHT alone."
+            exit 1
+          }
+          test -f "$CELL_SDK/samples/mk/sdk.makedef.mk" || {
+            echo "ERROR: $CELL_SDK/samples/mk/sdk.makedef.mk was not found."
+            exit 1
+          }
+
+      - name: Verify Nova Lite patch
+        shell: bash
+        run: |
+          set -e
+          grep -n '3537, 0x1040' src/main.c
+          grep -n 'Register user-supplied VID/PIDs FIRST' src/main.c
+
+      - name: Build xpad.sprx
+        shell: bash
+        working-directory: src
+        run: |
+          set -e
+          make clean || true
+          make
+          test -f xpad.sprx
+
+      - name: Prepare artifact
+        shell: bash
+        run: |
+          set -e
+          mkdir -p artifact
+          cp src/xpad.sprx artifact/xpad.sprx
+          cp xpad_devices.txt artifact/xpad_devices.txt
+          cp NOVALITE_PATCH.txt artifact/NOVALITE_PATCH.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps3xpad-t4-novalite-3537-1040
+          path: artifact/
+          if-no-files-found: error
