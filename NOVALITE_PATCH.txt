@@ -1,0 +1,22 @@
+GameSir T4 Nova Lite PS3xPAD patch
+
+Confirmed on the user's controller:
+- Green / XInput mode
+- VID:PID 3537:1040
+- Windows identifies it as Xbox 360 Controller for Windows
+
+Changes in this source:
+1. Adds 3537:1040 as a high-priority built-in wired XInput device.
+2. Registers xpad_devices.txt custom devices BEFORE the built-in table.
+   This fixes the alpha001 problem where the PS3 LDD table could fill before
+   a custom device was registered.
+3. Bundled xpad_devices.txt contains 3537:1040 / XTYPE_XBOX360.
+
+IMPORTANT BUILD NOTE
+The original alpha001 source Makefile uses CELL_SDK/samples/mk and Cell SDK
+stub libraries. It is NOT a drop-in PSL1GHT/ps3dev-local project.
+
+Install target after compilation:
+  /dev_hdd0/plugins/xpad.sprx
+
+For the first test, do NOT install xpad_game.sprx / rumble.

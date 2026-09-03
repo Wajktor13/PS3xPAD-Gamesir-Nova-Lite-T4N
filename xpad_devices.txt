@@ -1,0 +1,3 @@
+# GameSir T4 Nova Lite - confirmed Windows XInput/green mode
+# VID:PID = 3537:1040
+0x3537, 0x1040, GameSir T4 Nova Lite, XTYPE_XBOX360
