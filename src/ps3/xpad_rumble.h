@@ -24,6 +24,29 @@
 // sys_event_port_connect_ipc().
 #define RUMBLE_IPC_KEY   0x7870616472756d62ULL // "xpadrumb"
 
+// Reserved data1 value used once by xpad_game.sprx after its hooks are
+// installed. The VSH half turns this acknowledgement into an on-screen toast,
+// so the user sees confirmation only after the game module really started.
+#define XPAD_EV_GAME_READY 0x5850414447414D45ULL // "XPADGAME"
+
+// Filesystem fallback for the ready acknowledgement. Some HEN/Cobra builds
+// allow the game SPRX to start normally but reject cross-process event-port
+// connections. The game writes this tiny marker after installing its hooks;
+// the VSH plugin consumes and removes it. Rumble still prefers the event
+// queue, while the activation toast remains reliable on those firmwares.
+#define XPAD_GAME_READY_PATH  "/dev_hdd0/plugins/ps3xpad/xpad_game.ready"
+#define XPAD_GAME_READY_MAGIC 0x58505244U // "XPRD"
+
+typedef struct xpad_game_ready_file {
+  uint32_t magic;
+  uint32_t hook_count;
+  uint32_t process_id;
+} XPAD_GAME_READY_FILE_t;
+
+/* Size written by the legacy companion. The VSH reader accepts it so replacing the two
+   modules in either order cannot turn an old ready marker into an error. */
+#define XPAD_GAME_READY_V1_SIZE 8U
+
 // Queued events the VSH side buffers before the game side's send blocks/drops.
 // Rumble updates are low-rate (a handful per second per pad), so a shallow
 // queue is plenty and keeps latency low.
@@ -36,6 +59,11 @@
 //                       single system-wide libpad namespace, so both agree.
 //   data2 = left  / large / low-frequency motor value (0..255)
 //   data3 = right / small / high-frequency motor value (0..255)
+//
+// The one non-rumble event uses:
+//   data1 = XPAD_EV_GAME_READY
+//   data2 = number of successfully installed game hooks (expected: 4)
+//   data3 = PID of the game process that installed them
 //
 // PS3's CellPadActParam exposes motor[0] = small motor (on/off, 0 or 1) and
 // motor[1] = large motor (0..255). The game side maps:

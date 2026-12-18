@@ -1,0 +1,10 @@
+# GameSir Nova Lite (T4N) - standard mapping
+# Profile 0 disables custom mappings. Both Nova shortcuts still work.
+# To swap A and B, set ACTIVE_PROFILE to 1 and reboot the PS3.
+# Restore 0 and reboot to undo the swap.
+ACTIVE_PROFILE = 0
+START_ENABLED = 1
+
+[REMAP_SETTING_1]
+CROSS = CIRCLE
+CIRCLE = CROSS

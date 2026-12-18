@@ -91,9 +91,8 @@ int strncasecmp (__const char *s1, __const char *s2, size_t n)
 
 int strcasecmp (__const char *s1, __const char *s2)
 {
-  int c1, c2, n;
-  n=strlen(s1);
-  while (n > 0)
+  int c1, c2;
+  for (;;)
     {
       c1 = *((unsigned char *)(s1++));
       if (c1 >= 'A' && c1 <= 'Z')
@@ -109,9 +108,7 @@ int strcasecmp (__const char *s1, __const char *s2)
         {
           return 0;
         }
-      --n;
     }
-  return 0;
 }
 
 int strncmp(const char* s1, const char* s2, size_t n)
@@ -198,4 +195,3 @@ size_t strspn(const char *s1, const char *s2)
         ret++;
     return ret;
 }
-

@@ -9,46 +9,67 @@
 #include <sys/timer.h>
 #include <sys/types.h>
 #include <sys/time.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netex/net.h>
 #include <cell/sysmodule.h>
 #include <cell/pad.h>
 #include <cell/pad/libpad_dbg.h>
 #include <cell/usbd.h>
 #include <cell/cell_fs.h>
+#include "nova_hid.h"
 #include "ControlStruct.h"
+#include "xpad_analog.h"
 #include "xpad_rumble.h"
 
 #define THREAD_NAME "xpaddt"
 #define STOP_THREAD_NAME "xpadds"
 #define INJECT_THREAD_NAME "xpaddi"
+#define MANUAL_LOADER_THREAD_NAME "xpadgld"
+#define VIEWER_THREAD_NAME "xpadnet"
+#define VIEWER_DISCOVERY_PORT 39001
+#define VIEWER_DISCOVERY_SIZE 8
+#define VIEWER_DISCOVERY_STALE_USEC (5ULL * 1000ULL * 1000ULL)
+#define VIEWER_PACKET_SIZE 18
 #define MAX_XPAD_DEV_NUM ((int32_t)(sizeof(xpad_info) / sizeof(xpad_info[0])))
 #define MAX_XPADW_DEV_NUM ((int32_t)(sizeof(xpadw_info) / sizeof(xpadw_info[0])))
+#define MAX_PSPAD_DEV_NUM ((int32_t)(sizeof(pspad_info) / sizeof(pspad_info[0])))
 #define MAX_XPAD_NUM CELL_PAD_MAX_PORT_NUM
 #define MAX_XPADW_NUM 4 // endpoint units on an Xbox 360 wireless receiver (1 per paired pad)
 #define MAX_UNIT_NUM (MAX_XPAD_NUM + MAX_XPADW_NUM)
 #define XPAD_DATA_LEN 14+2 // +2 for count and size fields
 #define XPADW_DATA_LEN 0x13+2
-#define MAX_XPAD_PAYLOAD 32 // largest wMaxPacketSize we accept (wireless receiver and many wired dongles report 32)
+#define MAX_XPAD_PAYLOAD 64 // safe for compatible pads that advertise 64-byte interrupt-IN reports
 #define MAX_XPAD_DATA_LEN (MAX_XPAD_PAYLOAD+2) // +2 for count and size fields
 #define XPAD_OUT_LEN 12 // largest LED/rumble command we send (wireless rumble is 12 bytes)
 #define RINGBUF_SIZE  10
-#define XPAD_DEVICES_PATH "/dev_hdd0/plugins/xpad_devices.txt"
+#define XPAD_DEVICES_PATH "/dev_hdd0/plugins/ps3xpad/xpad_devices.txt"
+#define XPAD_REMAP_PATH "/dev_hdd0/plugins/ps3xpad/xpad_remap.txt"
+#define XPAD_SETTINGS_PATH "/dev_hdd0/plugins/ps3xpad/xpad_settings.txt"
+#define XPAD_ANALOG_PATH "/dev_hdd0/plugins/ps3xpad/xpad_analog.txt"
+#define REMAP_FILE_SIZE 32768
 // debug log; low-volume lifecycle events only (registration, attach/detach,
 // transfer errors, game-process injection), see xlog(). Rotated on every
 // plugin start (see xlog_init): xpad.log -> xpad.log.1 -> xpad.log.2, so the
 // two previous boots are preserved. This matters because a console that
 // freezes when launching a game gets rebooted by the user, and without
 // rotation that reboot would truncate the very log that captured the freeze.
-#define XPAD_LOG_PATH   "/dev_hdd0/plugins/xpad.log"
-#define XPAD_LOG_PATH_1 "/dev_hdd0/plugins/xpad.log.1"
-#define XPAD_LOG_PATH_2 "/dev_hdd0/plugins/xpad.log.2"
+#define XPAD_LOG_PATH   "/dev_hdd0/plugins/ps3xpad/xpad.log"
+#define XPAD_LOG_PATH_1 "/dev_hdd0/plugins/ps3xpad/xpad.log.1"
+#define XPAD_LOG_PATH_2 "/dev_hdd0/plugins/ps3xpad/xpad.log.2"
 // cellUsbd error codes (cell/usbd_error.h). Earlier revisions of this plugin
 // mislabeled 0x80110006 as "not initialized" and retried the whole
 // registration pass on it, which can never succeed: 0x80110006 actually
 // means an identical LDD is already registered (duplicate name or VID/PID -
 // e.g. from a partial earlier pass, a duplicate table entry, or another
 // plugin claiming the same device).
+#ifndef CELL_USBD_ERROR_NOT_INITIALIZED
 #define CELL_USBD_ERROR_NOT_INITIALIZED        ((int32_t)0x80110001)
+#endif
+#ifndef CELL_USBD_ERROR_LDD_ALREADY_REGISTERED
 #define CELL_USBD_ERROR_LDD_ALREADY_REGISTERED ((int32_t)0x80110006)
+#endif
 // 0x801100FF is returned by cellUsbdRegisterExtraLdd() once cellUsbd's
 // fixed-size LDD table is full (retail hardware accepts only ~22 entries,
 // shared across every plugin on the system). This built-in device table is
@@ -133,12 +154,13 @@
 // MOD's "Game Plugins" page, which injects xpad_game.sprx long after the game
 // has settled and under the user's control. Users whose CFW handles
 // LOAD_PROC_MODULE fine can restore the old convenience by creating the file.
-#define XPAD_AUTO_INJECT 1
-#define XPAD_GAME_SPRX_PATH "/dev_hdd0/plugins/xpad_game.sprx"
+#define XPAD_AUTO_INJECT 0 // HEN-safe build: never inject merely because a game appeared
+#define XPAD_MANUAL_GAME_LOADER 1 // explicit SELECT+L3+R3 hold, after the game is ready
+#define XPAD_GAME_SPRX_PATH "/dev_hdd0/plugins/ps3xpad/xpad_game.sprx"
 // existence of this file enables auto-injection (see LOADER-WEDGE FIX above)
-#define XPAD_INJECT_OPT_IN_PATH "/dev_hdd0/plugins/xpad_auto_inject.txt"
+#define XPAD_INJECT_OPT_IN_PATH "/dev_hdd0/plugins/ps3xpad/xpad_auto_inject.txt"
 
-#if XPAD_AUTO_INJECT
+#if XPAD_AUTO_INJECT || XPAD_MANUAL_GAME_LOADER
 // Cobra/Mamba syscall-8 dispatch and PS3MAPI opcodes (see TODO.md section 8).
 // Values verified against aldostools/Mamba stage2/ps3mapi_core.h.
 #define SYSCALL8_OPCODE_PS3MAPI            0x7777ULL
@@ -157,7 +179,9 @@
 
 enum XTYPES {
   XTYPE_XBOX360 = 1,
-  XTYPE_XBOX360W = 2
+  XTYPE_XBOX360W = 2,
+  PTYPE_PS4 = 3,
+  PTYPE_PS5 = 4
 };
 
 typedef struct xpad_device {
@@ -179,7 +203,10 @@ typedef struct xpad_device {
 // register within the budget. The long tail of legacy arcade sticks, guitars
 // and clones follows and is what gets dropped when the table fills up.
 static XPAD_INFO_t xpad_info[] = {
-	{0x045e, 0x028e, "Microsoft X-Box 360 pad"},
+	{0x3537, 0x1040, "GameSir Nova Lite (XInput)"},
+	{0x3537, 0x1041, "GameSir Nova Lite (HID)"},
+	{0x3537, 0x2106, "GameSir receiver"},
+	{0x045e, 0x028e, "Xbox 360 / compatible XInput controller"},
 	{0x046d, 0xc21d, "Logitech Gamepad F310"},
 	{0x046d, 0xc21e, "Logitech Gamepad F510"},
 	{0x046d, 0xc21f, "Logitech Gamepad F710"},
@@ -198,10 +225,6 @@ static XPAD_INFO_t xpad_info[] = {
 	{0x2dc8, 0x310b, "8BitDo Ultimate 2 Wireless (2.4GHz dongle)"},
 	{0x2dc8, 0x6001, "8BitDo SN30 Pro"},
 	// GameSir XInput pads; their 2.4GHz dongles also present as wired XInput
-	{0x3537, 0x1040, "GameSir T4 Nova Lite (XInput)"},
-	// Nova Lite original uses 3537:1040 in USB-wired XInput/green mode.
-	// Keep it high in the table so it registers before the PS3 LDD budget fills.
-	{0x3537, 0x1040, "GameSir Nova Lite (XInput)"},
 	{0x3537, 0x1004, "GameSir T4 Kaleid"},
 	{0x3537, 0x100f, "GameSir Nova 2 Lite"},
 	{0x044f, 0xb326, "Thrustmaster Gamepad GP XID"},
@@ -261,6 +284,24 @@ static XPAD_INFO_t xpadw_info[] = {
  {0x045e, 0x0719, "Xbox 360 Wireless Receiver"},
 };
 
+typedef struct ps_pad_device {
+	uint16_t vid;
+	uint16_t pid;
+	const char *name;
+	uint8_t xtype;
+} PSPAD_INFO_t;
+
+/* Sony HID pads must be registered before the long XInput table consumes
+   cellUsbd's small extra-LDD budget. These are direct USB connections: the
+   raw report still contains the touchpad click before the PS3 pad driver
+   reduces it to CellPadData. */
+static PSPAD_INFO_t pspad_info[] = {
+	{0x054c, 0x05c4, "Sony DualShock 4 (CUH-ZCT1)", PTYPE_PS4},
+	{0x054c, 0x09cc, "Sony DualShock 4 (CUH-ZCT2)", PTYPE_PS4},
+	{0x054c, 0x0ce6, "Sony DualSense", PTYPE_PS5},
+	{0x054c, 0x0df2, "Sony DualSense Edge", PTYPE_PS5},
+};
+
 // user-supplied devices loaded from XPAD_DEVICES_PATH at plugin start
 typedef struct {
 	uint16_t vid;
@@ -279,6 +320,7 @@ static int32_t extra_skipped = 0; // device list lines rejected by the parser
 // shutdown_usb() unregister exactly what was registered.
 static uint8_t xpad_lddreg[sizeof(xpad_info) / sizeof(xpad_info[0])];
 static uint8_t xpadw_lddreg[sizeof(xpadw_info) / sizeof(xpadw_info[0])];
+static uint8_t pspad_lddreg[sizeof(pspad_info) / sizeof(pspad_info[0])];
 static uint8_t extra_lddreg[MAX_EXTRA_DEV_NUM];
 static int32_t reg_conflicts;      // entries skipped: LDD already registered
 static int32_t reg_budget_full;    // cellUsbd LDD table filled up mid-pass
@@ -307,6 +349,16 @@ typedef struct xpad_unit {
   int32_t tcount; /* Transfer counts */
   uint8_t xtype;
 
+  /* Preserve short button presses and trigger peaks while the 2 ms worker
+     consumes only the newest USB state. Values use the same byte order as
+     XBOX360_IN_REPORT on the big-endian PPU. */
+  uint16_t producer_buttons;
+  uint16_t pending_press_edges;
+  uint32_t producer_ps_buttons;
+  uint32_t pending_ps_press_edges;
+  uint8_t pending_trig_l;
+  uint8_t pending_trig_r;
+
   // methods to their respective controllers
   int32_t (*read_input)(struct xpad_unit *unit, void *data);
   int32_t (*set_led)(struct xpad_unit *unit, uint8_t led);
@@ -325,6 +377,12 @@ typedef struct xpad_unit {
   uint8_t out_data[XPAD_OUT_LEN];
   uint8_t out_busy;
 
+  /* Nova output state, guarded by rb_mutex. Keep the newest requested
+     motor values pending until the USB transfer completes successfully. */
+  uint8_t nova_rumble_left, nova_rumble_right, nova_rumble_dirty;
+  uint8_t nova_rumble_logs;
+  uint64_t nova_rumble_retry_at, nova_rumble_stop_at;
+
   /* Lifecycle guards: 'closing' stops completion callbacks from touching
      the unit or resubmitting transfers; 'pending' counts async USBD
      requests whose callbacks have not finished yet. unit_free() sets
@@ -336,6 +394,15 @@ typedef struct xpad_unit {
      errors logged up to a small cap so a dying device cannot flood the log */
   uint8_t dbg_first_in;
   uint8_t dbg_err_count;
+  uint8_t dbg_raw_count;
+  uint8_t nova, insert_logged, failures, step, hid_count, hid_if[3];
+  uint16_t hid_length[3];
+  uint64_t fight_since;
+  uint8_t fight_mode, fight_latched, seen_axes;
+  int32_t insert_error;
+  uint64_t last_error_log;
+  NovaMap map;
+  uint8_t ctrl[512];
 
   /* Buffer for interrupt transfer */
   unsigned char data[0];
@@ -348,6 +415,88 @@ typedef struct {
   XPAD_UNIT_t *pad_unit[MAX_XPAD_NUM]; /* Which unit owns each pad slot, NULL = free */
 } XPAD_t;
 
+typedef struct {
+  uint16_t buttons;
+  uint8_t lt;
+  uint8_t rt;
+  uint8_t lx;
+  uint8_t ly;
+  uint8_t rx;
+  uint8_t ry;
+  uint8_t connected;
+} VIEWER_STATE_t;
+
+/* USB report layouts shared by DS4/DualSense revisions. Only the leading
+   gamepad fields are named; the remainder contains sensors, touch contacts
+   and status bytes which are not needed to expose the touchpad click. */
+typedef struct {
+  uint8_t report_id; /* 0x01 */
+  uint8_t x, y, rx, ry;
+  uint8_t buttons[3];
+  uint8_t z, rz;
+  uint8_t remainder[54];
+} PACKED DS4_USB_REPORT_t;
+
+typedef struct {
+  uint8_t report_id; /* 0x01 */
+  uint8_t x, y, rx, ry;
+  uint8_t z, rz;
+  uint8_t sequence;
+  uint8_t buttons[4];
+  uint8_t remainder[52];
+} PACKED DS5_USB_REPORT_t;
+
+/* HEN-safe remapping happens on the normalized CellPadData immediately
+   before cellPadLddDataInsert(). It therefore needs no game-process hook,
+   DEX EBOOT or PS3MAPI injection. Digital mappings keep pressure values,
+   so an analog trigger may be mapped to a pressure-sensitive face button. */
+enum REMAP_DIGITAL_ID {
+  REMAP_CROSS = 0,
+  REMAP_CIRCLE,
+  REMAP_TRIANGLE,
+  REMAP_SQUARE,
+  REMAP_R1,
+  REMAP_R2,
+  REMAP_R3,
+  REMAP_L1,
+  REMAP_L2,
+  REMAP_L3,
+  REMAP_DPAD_UP,
+  REMAP_DPAD_LEFT,
+  REMAP_DPAD_DOWN,
+  REMAP_DPAD_RIGHT,
+  REMAP_START,
+  REMAP_SELECT,
+  REMAP_PS,
+  REMAP_DIGITAL_OUTPUT_COUNT,
+  REMAP_TOUCHPAD = REMAP_DIGITAL_OUTPUT_COUNT,
+  REMAP_DIGITAL_COUNT
+};
+
+#define REMAP_EXTRA_TOUCHPAD 0x01
+
+enum REMAP_AXIS_ID {
+  REMAP_AXIS_LEFT_X = 0,
+  REMAP_AXIS_LEFT_Y,
+  REMAP_AXIS_RIGHT_X,
+  REMAP_AXIS_RIGHT_Y,
+  REMAP_AXIS_COUNT
+};
+
+typedef struct {
+  uint8_t digital_map[REMAP_DIGITAL_COUNT];
+  uint32_t digital_explicit;
+  uint8_t axis_map[REMAP_AXIS_COUNT];
+  uint8_t axis_explicit;
+  uint8_t invert_axes;
+  uint8_t profile;
+  uint8_t enabled;
+  uint8_t start_enabled;
+  uint8_t loaded;
+  uint16_t rules;
+  uint16_t rejected;
+} REMAP_CONFIG_t;
+
 int xpadd_start(uint64_t arg);
 int xpadd_stop(void);
 
@@ -357,9 +506,19 @@ static int32_t xpad_attach(int32_t dev_id);
 static int32_t xpad_detach(int32_t dev_id);
 static int32_t xpad_detach_all(void);
 static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data);
-static void xpad_read_report(int32_t id, uint8_t *readBuf);
+static int32_t xpad_read_report(int32_t id, uint8_t *readBuf);
 static int32_t xpad_set_led(XPAD_UNIT_t *unit, uint8_t led);
 static int32_t xpad_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval);
+
+// wired DualShock 4 / DualSense methods
+static int32_t pspad_probe(int32_t dev_id);
+static int32_t pspad_attach(int32_t dev_id);
+static int32_t pspad_detach(int32_t dev_id);
+static int32_t pspad_detach_all(void);
+static int32_t pspad_read_input(XPAD_UNIT_t *unit, void *data);
+static void pspad_read_report(XPAD_UNIT_t *unit, uint8_t *readBuf);
+static int32_t pspad_set_led(XPAD_UNIT_t *unit, uint8_t led);
+static int32_t pspad_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval);
 
 // wireless Xbox 360 controller methods
 static int32_t xpadw_probe(int32_t dev_id);
@@ -387,6 +546,11 @@ static int32_t create_rumble_queue(void);
 static void destroy_rumble_queue(void);
 static void route_rumble(int32_t port, uint8_t lval, uint8_t rval);
 static void drain_rumble_queue(void);
+static void poll_game_ready_file(void);
+#if XPAD_MANUAL_GAME_LOADER
+static void poll_manual_game_loader(void);
+static void manual_loader_feed_normalized(int32_t id, const CellPadData *data);
+#endif
 #if XPAD_AUTO_INJECT
 static void try_auto_inject(void);
 #endif
@@ -394,6 +558,17 @@ static void try_auto_inject(void);
 // notifications
 static void notify_pad_connected(XPAD_UNIT_t *unit);
 static void notify_pad_disconnected(XPAD_UNIT_t *unit);
+
+// UDP gamepad viewer
+static void viewer_network_thread(uint64_t arg);
+static void viewer_update_x360(int32_t id, const XBOX360_IN_REPORT *report);
+static void viewer_update_x360w(int32_t id, const XBOX360W_IN_REPORT *report);
+static void viewer_set_connected(int32_t id, uint8_t connected);
+
+// HEN-safe VSH remapping
+static void load_remap_config(void);
+static void remap_apply(int32_t id, CellPadData *data, uint8_t extra_buttons);
+static void load_analog_config(void);
 
 // debug logging to XPAD_LOG_PATH (no-ops if the log file cannot be created)
 static void xlog(const char *text);
@@ -422,27 +597,65 @@ descriptor_table_t descriptor_table[] = {
 };
 
 static CellUsbdLddOps xpad_ops = {
-  0,
+  "xpad_extra",
   xpad_probe,
   xpad_attach,
   xpad_detach
 };
 
 static CellUsbdLddOps xpadw_ops = {
-  0,
+  "xpadw_extra",
   xpadw_probe,
   xpadw_attach,
   xpadw_detach
 };
 
+static CellUsbdLddOps pspad_ops = {
+  "pspad_extra",
+  pspad_probe,
+  pspad_attach,
+  pspad_detach
+};
+
+static int32_t last_logged_xpad_dev = -1;
+static int32_t last_logged_pspad_dev = -1;
+
 static XPAD_t XPAD;
 static uint8_t xpad_led[4] = {ledOn1, ledOn2, ledOn3, ledOn4};
 static sys_ppu_thread_t thread_id = 1;
+static sys_ppu_thread_t viewer_thread_id = (sys_ppu_thread_t)-1;
 static sys_mutex_t xpad_mutex;
+static sys_mutex_t viewer_mutex;
 static int32_t handle[CELL_PAD_MAX_PORT_NUM];
 static volatile uint8_t running;
 static sys_event_queue_t rumble_queue;
 static uint8_t rumble_queue_ready; // set once the queue exists
+static VIEWER_STATE_t viewer_state[MAX_XPAD_NUM];
+static uint16_t viewer_sequence[MAX_XPAD_NUM];
+static REMAP_CONFIG_t remap_config;
+static XPAD_ANALOG_CONFIG_t analog_config;
+static uint8_t remap_hotkey_down[MAX_XPAD_NUM];
+#if XPAD_MANUAL_GAME_LOADER
+static volatile uint8_t game_loader_inflight;
+static volatile uint32_t game_loader_attempted_pid;
+static volatile uint32_t game_loader_active_pid;
+static volatile uint64_t game_loader_call_t0;
+static uint8_t game_loader_hang_logged;
+static uint8_t game_loader_combo_latched;
+static uint64_t game_loader_combo_since;
+static uint64_t game_loader_last_pad_poll;
+static uint64_t game_loader_last_pid_poll;
+static uint16_t game_loader_pad_d1[MAX_XPAD_NUM];
+static uint16_t game_loader_pad_d2[MAX_XPAD_NUM];
+static uint64_t game_loader_usb_combo_since[MAX_XPAD_NUM];
+static uint8_t game_loader_usb_combo_latched[MAX_XPAD_NUM];
+static volatile uint8_t game_loader_usb_request_port;
+static uint8_t game_loader_libpad_probe_logged;
+static uint64_t libpad_retry_after;
+static uint32_t last_pad_mask = 0xffffffffu;
+static uint8_t axes_seen[CELL_PAD_MAX_PORT_NUM];
+static uint8_t game_loader_libpad_button_logs;
+#endif
 
 SYS_MODULE_INFO(XPADD, 0, 1, 0);
 SYS_MODULE_START(xpadd_start);
@@ -469,13 +682,15 @@ static inline uint64_t time_now_usec(void) {
 static inline void sys_pad_dbg_ldd_register_controller(uint8_t *data, int32_t *handle, uint8_t addr, uint32_t capability) {
 
   // syscall for registering a virtual controller with custom capabilities
-  system_call_4(574, (uint8_t *)data, (int32_t *)handle, (uint8_t)addr, (uint32_t)capability);
+  system_call_4(574, (uint64_t)(uint32_t)data, (uint64_t)(uint32_t)handle,
+                (uint64_t)addr, (uint64_t)capability);
 }
 
 static inline void sys_pad_dbg_ldd_set_data_insert_mode(int32_t handle, uint16_t addr, uint32_t *mode, uint8_t addr2) {
 
   // syscall for controlling button data filter (allows a virtual controller to be used in games)
-  system_call_4(573, handle, addr, mode, addr2);
+  system_call_4(573, (uint64_t)handle, (uint64_t)addr,
+                (uint64_t)(uint32_t)mode, (uint64_t)addr2);
 }
 
 void *getNIDfunc(const char * vsh_module, uint32_t fnid, int32_t offset) {
@@ -532,6 +747,14 @@ static char *append_str(char *dst, const char *src) {
   while (*src) {
     *dst++ = *src++;
   }
+  *dst = 0;
+  return(dst);
+}
+
+static char *append_hex8(char *dst, uint8_t v) {
+  static const char hexdig[] = "0123456789ABCDEF";
+  *dst++ = hexdig[(v >> 4) & 0xF];
+  *dst++ = hexdig[v & 0xF];
   *dst = 0;
   return(dst);
 }
@@ -721,6 +944,11 @@ static void xlog_proc(const char *what, const char *name, uint32_t pid) {
 static const char *find_device_name(uint16_t vid, uint16_t pid) {
   int32_t i;
 
+  for (i = 0; i < MAX_PSPAD_DEV_NUM; i++) {
+    if (pspad_info[i].vid == vid && pspad_info[i].pid == pid) {
+      return(pspad_info[i].name);
+    }
+  }
   for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
     if (xpad_info[i].vid == vid && xpad_info[i].pid == pid) {
       return(xpad_info[i].name);
@@ -793,6 +1021,11 @@ static char *trim_field(char *s) {
 static int32_t builtin_known(uint16_t vid, uint16_t pid) {
   int32_t i;
 
+  for (i = 0; i < MAX_PSPAD_DEV_NUM; i++) {
+    if (pspad_info[i].vid == vid && pspad_info[i].pid == pid) {
+      return(1);
+    }
+  }
   for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
     if (xpad_info[i].vid == vid && xpad_info[i].pid == pid) {
       return(1);
@@ -822,7 +1055,7 @@ static void devlist_warn(int32_t line_no, const char *reason) {
 
   extra_skipped++;
   m = msg;
-  m = append_str(m, "XPAD: devices.txt line ");
+  m = append_str(m, "XPAD Rev: devices.txt line ");
   m = append_int(m, line_no);
   m = append_str(m, " skipped (");
   m = append_str(m, reason);
@@ -910,14 +1143,17 @@ static void load_extra_devices(void) {
       // protocol; 8BitDo/GameSir 2.4GHz dongles speak plain wired XInput.
       // treat non-Microsoft VIDs as wired to avoid the classic misconfig
       if (vid != 0x045e) {
-        show_msg((char *)"XPAD: XBOX360W is only for MS receivers, using XBOX360");
+        show_msg((char *)"XPAD Rev: XBOX360W is only for MS receivers, using XBOX360");
         xtype = XTYPE_XBOX360;
       } else {
         xtype = XTYPE_XBOX360W;
       }
+    } else if (strcasecmp(xt, "PTYPE_PS4") == 0) {
+      xtype = PTYPE_PS4;
+    } else if (strcasecmp(xt, "PTYPE_PS5") == 0 || strcasecmp(xt, "PTYPE_DUALSENSE") == 0) {
+      xtype = PTYPE_PS5;
     } else if (strcasecmp(xt, "XTYPE_XBOX") == 0 || strcasecmp(xt, "XTYPE_XBOXONE") == 0 ||
-               strcasecmp(xt, "PTYPE_PS3") == 0 || strcasecmp(xt, "PTYPE_PS4") == 0 ||
-               strcasecmp(xt, "PTYPE_BT") == 0) {
+               strcasecmp(xt, "PTYPE_PS3") == 0 || strcasecmp(xt, "PTYPE_BT") == 0) {
       devlist_warn(line_no, "type not supported yet");
       line = next;
       continue;
@@ -960,6 +1196,537 @@ static void load_extra_devices(void) {
   xlog_code("xpad_devices.txt entries loaded", extra_count);
 }
 
+static const char *remap_digital_names[REMAP_DIGITAL_COUNT] = {
+  "CROSS", "CIRCLE", "TRIANGLE", "SQUARE",
+  "R1", "R2", "R3", "L1", "L2", "L3",
+  "DPAD_UP", "DPAD_LEFT", "DPAD_DOWN", "DPAD_RIGHT",
+  "START", "SELECT", "PS", "TOUCHPAD"
+};
+
+static const char *remap_axis_names[REMAP_AXIS_COUNT] = {
+  "ANALOG_LEFT_X", "ANALOG_LEFT_Y", "ANALOG_RIGHT_X", "ANALOG_RIGHT_Y"
+};
+
+static int32_t read_text_file(const char *path, char *buffer, uint32_t size) {
+  int32_t fd, result;
+  uint64_t nread = 0;
+
+  if (size < 2 || cellFsOpen(path, CELL_FS_O_RDONLY, &fd, NULL, 0) != CELL_FS_SUCCEEDED) {
+    return(-1);
+  }
+  result = cellFsRead(fd, buffer, size - 1, &nread);
+  cellFsClose(fd);
+  if (result != CELL_FS_SUCCEEDED) {
+    return(-1);
+  }
+  if (nread >= size) {
+    nread = size - 1;
+  }
+  buffer[nread] = 0;
+  return((int32_t)nread);
+}
+
+static void load_analog_config(void) {
+  static char buffer[4096];
+
+  xpad_analog_defaults(&analog_config);
+  if (read_text_file(XPAD_ANALOG_PATH, buffer, sizeof(buffer)) < 0) {
+    xlog("analog: no xpad_analog.txt, using safe DS3 defaults (80%, 4% deadzone)");
+    return;
+  }
+  xpad_analog_parse_buffer(&analog_config, buffer);
+  xlog_code("analog: saturation percent", analog_config.saturation);
+  xlog_code("analog: radial deadzone percent", analog_config.deadzone);
+}
+
+static int32_t parse_decimal(char *text, int32_t *value) {
+  char *p = trim_field(text);
+  int32_t v = 0, digits = 0;
+
+  while (*p >= '0' && *p <= '9') {
+    v = v * 10 + (*p++ - '0');
+    digits++;
+  }
+  while (*p == ' ' || *p == '\t' || *p == '\r') {
+    p++;
+  }
+  if (digits == 0 || *p != 0) {
+    return(-1);
+  }
+  *value = v;
+  return(0);
+}
+
+static int32_t remap_find_digital(const char *name) {
+  int32_t i;
+
+  for (i = 0; i < REMAP_DIGITAL_COUNT; i++) {
+    if (strcasecmp(name, remap_digital_names[i]) == 0) {
+      return(i);
+    }
+  }
+  /* Friendly XInput aliases. PS3 names remain canonical in the file. */
+  if (strcasecmp(name, "A") == 0) return(REMAP_CROSS);
+  if (strcasecmp(name, "B") == 0) return(REMAP_CIRCLE);
+  if (strcasecmp(name, "Y") == 0) return(REMAP_TRIANGLE);
+  if (strcasecmp(name, "X") == 0) return(REMAP_SQUARE);
+  if (strcasecmp(name, "LB") == 0) return(REMAP_L1);
+  if (strcasecmp(name, "LT") == 0) return(REMAP_L2);
+  if (strcasecmp(name, "LS") == 0) return(REMAP_L3);
+  if (strcasecmp(name, "RB") == 0) return(REMAP_R1);
+  if (strcasecmp(name, "RT") == 0) return(REMAP_R2);
+  if (strcasecmp(name, "RS") == 0) return(REMAP_R3);
+  if (strcasecmp(name, "BACK") == 0) return(REMAP_SELECT);
+  if (strcasecmp(name, "GUIDE") == 0 || strcasecmp(name, "HOME") == 0) return(REMAP_PS);
+  return(-1);
+}
+
+static int32_t remap_find_axis(const char *name) {
+  int32_t i;
+
+  for (i = 0; i < REMAP_AXIS_COUNT; i++) {
+    if (strcasecmp(name, remap_axis_names[i]) == 0) {
+      return(i);
+    }
+  }
+  if (strcasecmp(name, "LX") == 0) return(REMAP_AXIS_LEFT_X);
+  if (strcasecmp(name, "LY") == 0) return(REMAP_AXIS_LEFT_Y);
+  if (strcasecmp(name, "RX") == 0) return(REMAP_AXIS_RIGHT_X);
+  if (strcasecmp(name, "RY") == 0) return(REMAP_AXIS_RIGHT_Y);
+  return(-1);
+}
+
+static int32_t remap_invert_axis(const char *line) {
+  if (strcasecmp(line, "INVERT_ANALOG_LEFT_X_AXIS") == 0) return(REMAP_AXIS_LEFT_X);
+  if (strcasecmp(line, "INVERT_ANALOG_LEFT_Y_AXIS") == 0) return(REMAP_AXIS_LEFT_Y);
+  if (strcasecmp(line, "INVERT_ANALOG_RIGHT_X_AXIS") == 0) return(REMAP_AXIS_RIGHT_X);
+  if (strcasecmp(line, "INVERT_ANALOG_RIGHT_Y_AXIS") == 0) return(REMAP_AXIS_RIGHT_Y);
+  return(-1);
+}
+
+static int32_t remap_profile_from_settings(void) {
+  static char buffer[2048];
+  char *line, *next, *comment, *equals, *key, *value;
+  int32_t profile;
+
+  if (read_text_file(XPAD_SETTINGS_PATH, buffer, sizeof(buffer)) < 0) {
+    return(-1);
+  }
+  line = buffer;
+  while (line != NULL && *line != 0) {
+    if ((next = strchr(line, '\n')) != NULL) *next++ = 0;
+    if ((comment = strchr(line, '#')) != NULL) *comment = 0;
+    key = trim_field(line);
+    if ((equals = strchr(key, '=')) != NULL) {
+      *equals = 0;
+      value = trim_field(equals + 1);
+      key = trim_field(key);
+      if (strcasecmp(key, "REMAP") == 0 && parse_decimal(value, &profile) == 0 &&
+          profile >= 0 && profile <= 10) {
+        return(profile);
+      }
+    }
+    line = next;
+  }
+  return(-1);
+}
+
+static void remap_reset(void) {
+  int32_t i;
+
+  memset(&remap_config, 0, sizeof(remap_config));
+  memset(remap_hotkey_down, 0, sizeof(remap_hotkey_down));
+  for (i = 0; i < REMAP_DIGITAL_COUNT; i++) {
+    remap_config.digital_map[i] = (uint8_t)i;
+  }
+  for (i = 0; i < REMAP_AXIS_COUNT; i++) {
+    remap_config.axis_map[i] = (uint8_t)i;
+  }
+}
+
+/* Compatible with the useful part of the official 0.8 xpad_remap.txt:
+     [REMAP_SETTING_N]
+     R1 = R2
+     R2 = R1
+   This build also accepts ACTIVE_PROFILE and START_ENABLED before the first
+   section. If ACTIVE_PROFILE is omitted, REMAP=N from xpad_settings.txt is
+   used. Empty mappings and comments are ignored. */
+static void load_remap_config(void) {
+  static char buffer[REMAP_FILE_SIZE];
+  char *line, *next, *comment, *p, *equals, *key, *value, *section_end;
+  int32_t profile, file_profile = -1, start_enabled = -1;
+  int32_t section = 0, src, dst, axis, value_num;
+
+  remap_reset();
+  profile = remap_profile_from_settings();
+  if (profile < 0) {
+    profile = 0;
+  }
+  if (read_text_file(XPAD_REMAP_PATH, buffer, sizeof(buffer)) < 0) {
+    xlog("remap: no xpad_remap.txt, fixed standard mapping active");
+    return;
+  }
+
+  /* First pass: configuration directives may select the profile whose
+     section the second pass will parse. */
+  line = buffer;
+  while (line != NULL && *line != 0) {
+    if ((next = strchr(line, '\n')) != NULL) *next++ = 0;
+    if ((comment = strchr(line, '#')) != NULL) *comment = 0;
+    p = trim_field(line);
+    if (*p == '[') {
+      line = next;
+      continue;
+    }
+    if ((equals = strchr(p, '=')) != NULL) {
+      *equals = 0;
+      key = trim_field(p);
+      value = trim_field(equals + 1);
+      if (strcasecmp(key, "ACTIVE_PROFILE") == 0 && parse_decimal(value, &value_num) == 0 &&
+          value_num >= 0 && value_num <= 10) {
+        file_profile = value_num;
+      } else if (strcasecmp(key, "START_ENABLED") == 0 && parse_decimal(value, &value_num) == 0 &&
+                 (value_num == 0 || value_num == 1)) {
+        start_enabled = value_num;
+      }
+    }
+    line = next;
+  }
+  if (file_profile >= 0) {
+    profile = file_profile;
+  }
+  remap_config.profile = (uint8_t)profile;
+  remap_config.start_enabled = (uint8_t)(start_enabled < 0 ? (profile > 0) : start_enabled);
+  if (profile == 0) {
+    xlog("remap: disabled by profile 0");
+    return;
+  }
+
+  /* The first pass split the buffer in place, so reload it for the profile
+     parser. */
+  if (read_text_file(XPAD_REMAP_PATH, buffer, sizeof(buffer)) < 0) {
+    return;
+  }
+  line = buffer;
+  while (line != NULL && *line != 0) {
+    if ((next = strchr(line, '\n')) != NULL) *next++ = 0;
+    if ((comment = strchr(line, '#')) != NULL) *comment = 0;
+    p = trim_field(line);
+    if (*p == 0) {
+      line = next;
+      continue;
+    }
+    if (*p == '[') {
+      section = 0;
+      section_end = strchr(p + 1, ']');
+      if (section_end != NULL) {
+        *section_end = 0;
+        key = trim_field(p + 1);
+        if (strncasecmp(key, "REMAP_SETTING_", 14) == 0 &&
+            parse_decimal(key + 14, &value_num) == 0) {
+          section = value_num;
+        }
+      }
+      line = next;
+      continue;
+    }
+    if (section != profile) {
+      line = next;
+      continue;
+    }
+
+    axis = remap_invert_axis(p);
+    if (axis >= 0) {
+      remap_config.invert_axes |= (uint8_t)(1U << axis);
+      remap_config.rules++;
+      line = next;
+      continue;
+    }
+    equals = strchr(p, '=');
+    if (equals == NULL) {
+      remap_config.rejected++;
+      line = next;
+      continue;
+    }
+    *equals = 0;
+    key = trim_field(p);
+    value = trim_field(equals + 1);
+    if (*value == 0) {
+      line = next;
+      continue;
+    }
+    src = remap_find_digital(key);
+    dst = remap_find_digital(value);
+    if (src >= 0 && dst >= 0 && dst < REMAP_DIGITAL_OUTPUT_COUNT) {
+      remap_config.digital_map[src] = (uint8_t)dst;
+      remap_config.digital_explicit |= (uint32_t)(1U << src);
+      remap_config.rules++;
+      line = next;
+      continue;
+    }
+    src = remap_find_axis(key);
+    dst = remap_find_axis(value);
+    if (src >= 0 && dst >= 0) {
+      remap_config.axis_map[src] = (uint8_t)dst;
+      remap_config.axis_explicit |= (uint8_t)(1U << src);
+      remap_config.rules++;
+      line = next;
+      continue;
+    }
+    remap_config.rejected++;
+    line = next;
+  }
+
+  remap_config.loaded = remap_config.rules > 0 ? 1 : 0;
+  remap_config.enabled = (remap_config.loaded && remap_config.start_enabled) ? 1 : 0;
+  xlog_code("remap: active profile", remap_config.profile);
+  xlog_code("remap: rules loaded", remap_config.rules);
+  if (remap_config.rejected > 0) {
+    xlog_code("remap: invalid rules skipped", remap_config.rejected);
+  }
+}
+
+static uint8_t remap_read_digital(const CellPadData *data, int32_t id, uint8_t extra_buttons) {
+  switch (id) {
+    case REMAP_CROSS: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_CROSS]);
+    case REMAP_CIRCLE: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE]);
+    case REMAP_TRIANGLE: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE]);
+    case REMAP_SQUARE: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE]);
+    case REMAP_R1: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_R1]);
+    case REMAP_R2: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_R2]);
+    case REMAP_L1: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_L1]);
+    case REMAP_L2: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_L2]);
+    case REMAP_DPAD_UP: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_UP]);
+    case REMAP_DPAD_LEFT: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_LEFT]);
+    case REMAP_DPAD_DOWN: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_DOWN]);
+    case REMAP_DPAD_RIGHT: return((uint8_t)data->button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT]);
+    case REMAP_R3: return((data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & CELL_PAD_CTRL_R3) ? 0xff : 0);
+    case REMAP_L3: return((data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & CELL_PAD_CTRL_L3) ? 0xff : 0);
+    case REMAP_START: return((data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & CELL_PAD_CTRL_START) ? 0xff : 0);
+    case REMAP_SELECT: return((data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] & CELL_PAD_CTRL_SELECT) ? 0xff : 0);
+    case REMAP_PS: return((data->button[0] & CELL_PAD_CTRL_LDD_PS) ? 0xff : 0);
+    case REMAP_TOUCHPAD: return((extra_buttons & REMAP_EXTRA_TOUCHPAD) ? 0xff : 0);
+  }
+  return(0);
+}
+
+static void remap_clear_digital_source(CellPadData *data, int32_t id) {
+  switch (id) {
+    case REMAP_CROSS:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= ~CELL_PAD_CTRL_CROSS;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_CROSS] = 0;
+      break;
+    case REMAP_CIRCLE:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= ~CELL_PAD_CTRL_CIRCLE;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] = 0;
+      break;
+    case REMAP_TRIANGLE:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= ~CELL_PAD_CTRL_TRIANGLE;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE] = 0;
+      break;
+    case REMAP_SQUARE:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= ~CELL_PAD_CTRL_SQUARE;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE] = 0;
+      break;
+    case REMAP_R1:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= ~CELL_PAD_CTRL_R1;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_R1] = 0;
+      break;
+    case REMAP_R2:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= ~CELL_PAD_CTRL_R2;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_R2] = 0;
+      break;
+    case REMAP_R3:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= ~CELL_PAD_CTRL_R3;
+      break;
+    case REMAP_L1:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= ~CELL_PAD_CTRL_L1;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_L1] = 0;
+      break;
+    case REMAP_L2:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= ~CELL_PAD_CTRL_L2;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_L2] = 0;
+      break;
+    case REMAP_L3:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= ~CELL_PAD_CTRL_L3;
+      break;
+    case REMAP_DPAD_UP:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= ~CELL_PAD_CTRL_UP;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_UP] = 0;
+      break;
+    case REMAP_DPAD_LEFT:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= ~CELL_PAD_CTRL_LEFT;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_LEFT] = 0;
+      break;
+    case REMAP_DPAD_DOWN:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= ~CELL_PAD_CTRL_DOWN;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_DOWN] = 0;
+      break;
+    case REMAP_DPAD_RIGHT:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= ~CELL_PAD_CTRL_RIGHT;
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT] = 0;
+      break;
+    case REMAP_START:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= ~CELL_PAD_CTRL_START;
+      break;
+    case REMAP_SELECT:
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &= ~CELL_PAD_CTRL_SELECT;
+      break;
+    case REMAP_PS:
+      data->button[0] &= ~CELL_PAD_CTRL_LDD_PS;
+      break;
+  }
+}
+
+static void remap_write_digital(CellPadData *data, int32_t id, uint8_t pressure) {
+  uint16_t *digit0 = &data->button[0];
+  uint16_t *digit1 = &data->button[CELL_PAD_BTN_OFFSET_DIGITAL1];
+  uint16_t *digit2 = &data->button[CELL_PAD_BTN_OFFSET_DIGITAL2];
+
+  if (pressure == 0) return;
+  switch (id) {
+    case REMAP_CROSS: *digit2 |= CELL_PAD_CTRL_CROSS; data->button[CELL_PAD_BTN_OFFSET_PRESS_CROSS] = pressure; break;
+    case REMAP_CIRCLE: *digit2 |= CELL_PAD_CTRL_CIRCLE; data->button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] = pressure; break;
+    case REMAP_TRIANGLE: *digit2 |= CELL_PAD_CTRL_TRIANGLE; data->button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE] = pressure; break;
+    case REMAP_SQUARE: *digit2 |= CELL_PAD_CTRL_SQUARE; data->button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE] = pressure; break;
+    case REMAP_R1: *digit2 |= CELL_PAD_CTRL_R1; data->button[CELL_PAD_BTN_OFFSET_PRESS_R1] = pressure; break;
+    case REMAP_R2: *digit2 |= CELL_PAD_CTRL_R2; data->button[CELL_PAD_BTN_OFFSET_PRESS_R2] = pressure; break;
+    case REMAP_R3: *digit1 |= CELL_PAD_CTRL_R3; break;
+    case REMAP_L1: *digit2 |= CELL_PAD_CTRL_L1; data->button[CELL_PAD_BTN_OFFSET_PRESS_L1] = pressure; break;
+    case REMAP_L2: *digit2 |= CELL_PAD_CTRL_L2; data->button[CELL_PAD_BTN_OFFSET_PRESS_L2] = pressure; break;
+    case REMAP_L3: *digit1 |= CELL_PAD_CTRL_L3; break;
+    case REMAP_DPAD_UP: *digit1 |= CELL_PAD_CTRL_UP; data->button[CELL_PAD_BTN_OFFSET_PRESS_UP] = pressure; break;
+    case REMAP_DPAD_LEFT: *digit1 |= CELL_PAD_CTRL_LEFT; data->button[CELL_PAD_BTN_OFFSET_PRESS_LEFT] = pressure; break;
+    case REMAP_DPAD_DOWN: *digit1 |= CELL_PAD_CTRL_DOWN; data->button[CELL_PAD_BTN_OFFSET_PRESS_DOWN] = pressure; break;
+    case REMAP_DPAD_RIGHT: *digit1 |= CELL_PAD_CTRL_RIGHT; data->button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT] = pressure; break;
+    case REMAP_START: *digit1 |= CELL_PAD_CTRL_START; break;
+    case REMAP_SELECT: *digit1 |= CELL_PAD_CTRL_SELECT; break;
+    case REMAP_PS: *digit0 |= CELL_PAD_CTRL_LDD_PS; break;
+  }
+}
+
+static void remap_apply(int32_t id, CellPadData *data, uint8_t extra_buttons) {
+  uint8_t input[REMAP_DIGITAL_COUNT], output[REMAP_DIGITAL_OUTPUT_COUNT];
+  uint8_t axis_input[REMAP_AXIS_COUNT], axis_output[REMAP_AXIS_COUNT];
+  uint16_t digit1;
+  int32_t i, target;
+  uint8_t combo;
+
+  if (id < 0 || id >= MAX_XPAD_NUM || data == NULL) {
+    return;
+  }
+
+#if XPAD_MANUAL_GAME_LOADER
+  /* cellPadGetData in the VSH process does not always receive LDD updates
+     once a game owns the pad stream. Feed the loader hotkey from the exact
+     normalized sample that is about to be inserted into the virtual port.
+     This is the same in-game path already proven by the remap hotkey. */
+  manual_loader_feed_normalized(id, data);
+#endif
+
+  /* Physical START+SELECT+DPAD_RIGHT toggles the selected profile. Detect
+     before remapping and consume the combo while held so games never see a
+     stray START/SELECT/right press. */
+  digit1 = data->button[CELL_PAD_BTN_OFFSET_DIGITAL1];
+  combo = ((digit1 & (CELL_PAD_CTRL_START | CELL_PAD_CTRL_SELECT | CELL_PAD_CTRL_RIGHT)) ==
+           (CELL_PAD_CTRL_START | CELL_PAD_CTRL_SELECT | CELL_PAD_CTRL_RIGHT));
+  if (combo) {
+    if (!remap_hotkey_down[id]) {
+      remap_hotkey_down[id] = 1;
+      if (remap_config.loaded) {
+        remap_config.enabled = remap_config.enabled ? 0 : 1;
+        if (remap_config.enabled) {
+          show_msg((char *)"XPAD Rev: remap enabled");
+        } else {
+          show_msg((char *)"XPAD Rev: remap disabled");
+        }
+      } else {
+        show_msg((char *)"XPAD Rev: no remap profile loaded");
+      }
+    }
+    if (remap_config.loaded) {
+      data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] &=
+        ~(CELL_PAD_CTRL_START | CELL_PAD_CTRL_SELECT | CELL_PAD_CTRL_RIGHT);
+      data->button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT] = 0;
+    }
+  } else {
+    remap_hotkey_down[id] = 0;
+  }
+  if (!remap_config.enabled) {
+    return;
+  }
+
+  /* Preserve every control that is not named as a physical source. Older
+     remapper builds cleared and rebuilt the entire digital pad even for a
+     profile containing only TOUCHPAD=SELECT. */
+  memset(output, 0, sizeof(output));
+  for (i = 0; i < REMAP_DIGITAL_COUNT; i++) {
+    input[i] = remap_read_digital(data, i, extra_buttons);
+  }
+  for (i = 0; i < REMAP_DIGITAL_COUNT; i++) {
+    if (!(remap_config.digital_explicit & (uint32_t)(1U << i))) {
+      continue;
+    }
+    target = remap_config.digital_map[i];
+    /* Multiple sources may feed one destination. Preserve the strongest
+       pressure instead of making the result depend on rule order. */
+    if (target >= 0 && target < REMAP_DIGITAL_OUTPUT_COUNT && input[i] > output[target]) {
+      output[target] = input[i];
+    }
+  }
+  /* A rule is a move. Remove only explicitly mapped physical sources, then
+     merge their saved values into the requested destinations. TOUCHPAD has
+     no native CellPadData destination and is therefore never cleared. */
+  for (i = 0; i < REMAP_DIGITAL_OUTPUT_COUNT; i++) {
+    if (remap_config.digital_explicit & (uint32_t)(1U << i)) {
+      remap_clear_digital_source(data, i);
+    }
+  }
+  for (i = 0; i < REMAP_DIGITAL_OUTPUT_COUNT; i++) {
+    uint8_t passthrough;
+    if (output[i] == 0) {
+      continue;
+    }
+    passthrough = remap_read_digital(data, i, 0);
+    if (passthrough > output[i]) {
+      output[i] = passthrough;
+    }
+    remap_write_digital(data, i, output[i]);
+  }
+
+  axis_input[REMAP_AXIS_LEFT_X] = (uint8_t)data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X];
+  axis_input[REMAP_AXIS_LEFT_Y] = (uint8_t)data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];
+  axis_input[REMAP_AXIS_RIGHT_X] = (uint8_t)data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X];
+  axis_input[REMAP_AXIS_RIGHT_Y] = (uint8_t)data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y];
+  /* Unmapped axes remain 1:1. Explicit sources are removed from their old
+     destinations first, then written to their requested destinations. This
+     makes a single LX=RX a move (LX becomes neutral) and reciprocal rules a
+     clean swap. */
+  memset(axis_output, 0x80, sizeof(axis_output));
+  for (i = 0; i < REMAP_AXIS_COUNT; i++) {
+    if (!(remap_config.axis_explicit & (1U << i))) {
+      axis_output[i] = axis_input[i];
+    }
+  }
+  for (i = 0; i < REMAP_AXIS_COUNT; i++) {
+    if (remap_config.axis_explicit & (1U << i)) {
+      target = remap_config.axis_map[i];
+      if (target >= 0 && target < REMAP_AXIS_COUNT) {
+        axis_output[target] = axis_input[i];
+      }
+    }
+  }
+  for (i = 0; i < REMAP_AXIS_COUNT; i++) {
+    if (remap_config.invert_axes & (1U << i)) {
+      axis_output[i] = (uint8_t)(0xff - axis_output[i]);
+    }
+  }
+  data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = axis_output[REMAP_AXIS_LEFT_X];
+  data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = axis_output[REMAP_AXIS_LEFT_Y];
+  data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = axis_output[REMAP_AXIS_RIGHT_X];
+  data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = axis_output[REMAP_AXIS_RIGHT_Y];
+}
+
 static void *_malloc(unsigned int size) {
 
   // vsh export for malloc
@@ -999,6 +1766,184 @@ static void unblock(sys_mutex_t mutex) {
   }
 }
 
+static uint16_t viewer_buttons(uint16_t buttons) {
+  uint16_t out = 0;
+  if (buttons & btnA) out |= 0x0001;
+  if (buttons & btnB) out |= 0x0002;
+  if (buttons & btnX) out |= 0x0004;
+  if (buttons & btnY) out |= 0x0008;
+  if (buttons & btnShoulderLeft) out |= 0x0010;
+  if (buttons & btnShoulderRight) out |= 0x0020;
+  if (buttons & btnBack) out |= 0x0040;
+  if (buttons & btnStart) out |= 0x0080;
+  if (buttons & btnHatLeft) out |= 0x0100;
+  if (buttons & btnHatRight) out |= 0x0200;
+  if (buttons & btnDigiUp) out |= 0x0400;
+  if (buttons & btnDigiDown) out |= 0x0800;
+  if (buttons & btnDigiLeft) out |= 0x1000;
+  if (buttons & btnDigiRight) out |= 0x2000;
+  if (buttons & btnXbox) out |= 0x4000;
+  return out;
+}
+
+static uint8_t viewer_axis_x(int16_t value) {
+  /* Match xpad_read_report(): the USB report is little-endian while the PPU
+     reads the packed 16-bit field in big-endian order. */
+  return (uint8_t)((value - 0x80) & 0xff);
+}
+
+static uint8_t viewer_axis_y(int16_t value) {
+  return (uint8_t)(((value ^ 0xff) - 0x80) & 0xff);
+}
+
+static void viewer_set_connected(int32_t id, uint8_t connected) {
+  if (id < 0 || id >= MAX_XPAD_NUM) {
+    return;
+  }
+  block(viewer_mutex);
+  viewer_state[id].connected = connected ? 1 : 0;
+  if (!connected) {
+    remap_hotkey_down[id] = 0;
+    viewer_state[id].buttons = 0;
+    viewer_state[id].lt = 0;
+    viewer_state[id].rt = 0;
+    viewer_state[id].lx = 0x80;
+    viewer_state[id].ly = 0x80;
+    viewer_state[id].rx = 0x80;
+    viewer_state[id].ry = 0x80;
+  }
+  unblock(viewer_mutex);
+}
+
+static void viewer_update_x360(int32_t id, const XBOX360_IN_REPORT *report) {
+  if (id < 0 || id >= MAX_XPAD_NUM || report == NULL) {
+    return;
+  }
+  block(viewer_mutex);
+  viewer_state[id].buttons = viewer_buttons(report->buttons);
+  viewer_state[id].lt = report->trigL;
+  viewer_state[id].rt = report->trigR;
+  viewer_state[id].lx = viewer_axis_x(report->left.x);
+  viewer_state[id].ly = viewer_axis_y(report->left.y);
+  viewer_state[id].rx = viewer_axis_x(report->right.x);
+  viewer_state[id].ry = viewer_axis_y(report->right.y);
+  viewer_state[id].connected = 1;
+  unblock(viewer_mutex);
+}
+
+static void viewer_update_x360w(int32_t id, const XBOX360W_IN_REPORT *report) {
+  if (id < 0 || id >= MAX_XPAD_NUM || report == NULL) {
+    return;
+  }
+  block(viewer_mutex);
+  viewer_state[id].buttons = viewer_buttons(report->buttons);
+  viewer_state[id].lt = report->trigL;
+  viewer_state[id].rt = report->trigR;
+  viewer_state[id].lx = viewer_axis_x(report->left.x);
+  viewer_state[id].ly = viewer_axis_y(report->left.y);
+  viewer_state[id].rx = viewer_axis_x(report->right.x);
+  viewer_state[id].ry = viewer_axis_y(report->right.y);
+  viewer_state[id].connected = 1;
+  unblock(viewer_mutex);
+}
+
+static void viewer_network_thread(uint64_t arg) {
+  int sock = -1;
+  int has_dest = 0;
+  uint64_t last_discovery = 0;
+  struct sockaddr_in dest;
+  (void)arg;
+
+  memset(&dest, 0, sizeof(dest));
+
+  while (running) {
+    int32_t i;
+    sys_timer_usleep(1000 * 8); /* 125 Hz telemetry, independent of 500 Hz input. */
+    if (sock < 0) {
+      struct sockaddr_in local;
+      sock = socket(AF_INET, SOCK_DGRAM, 0);
+      if (sock < 0) {
+        sys_timer_sleep(1);
+        continue;
+      }
+      memset(&local, 0, sizeof(local));
+      local.sin_family = AF_INET;
+      local.sin_port = htons(VIEWER_DISCOVERY_PORT);
+      local.sin_addr.s_addr = htonl(INADDR_ANY);
+      if (bind(sock, (struct sockaddr *)&local, sizeof(local)) < 0) {
+        socketclose(sock);
+        sock = -1;
+        sys_timer_sleep(1);
+        continue;
+      }
+    }
+    {
+      uint8_t discovery[32];
+      struct sockaddr_in sender;
+      socklen_t sender_len = sizeof(sender);
+      int received;
+
+      memset(&sender, 0, sizeof(sender));
+      received = recvfrom(sock, discovery, sizeof(discovery), MSG_DONTWAIT,
+                          (struct sockaddr *)&sender, &sender_len);
+      if (received >= VIEWER_DISCOVERY_SIZE &&
+          discovery[0] == 'X' && discovery[1] == 'P' &&
+          discovery[2] == 'V' && discovery[3] == 'D' &&
+          discovery[4] == 1 && sender.sin_family == AF_INET &&
+          sender.sin_addr.s_addr != htonl(INADDR_ANY) && sender.sin_port != 0) {
+        uint64_t now = time_now_usec();
+        int same_pc = has_dest && dest.sin_addr.s_addr == sender.sin_addr.s_addr;
+        if (!has_dest || same_pc || now - last_discovery > VIEWER_DISCOVERY_STALE_USEC) {
+          int changed = !has_dest || dest.sin_addr.s_addr != sender.sin_addr.s_addr ||
+                        dest.sin_port != sender.sin_port;
+          dest = sender; /* Reply to the viewer's actual IP and UDP source port. */
+          has_dest = 1;
+          last_discovery = now;
+          if (changed) {
+            xlog("viewer: PC discovered; dynamic unicast telemetry enabled");
+          }
+        }
+      }
+    }
+    if (has_dest && time_now_usec() - last_discovery > VIEWER_DISCOVERY_STALE_USEC) {
+      has_dest = 0;
+      xlog("viewer: PC discovery expired; waiting for a viewer announcement");
+    }
+    if (!has_dest) {
+      continue;
+    }
+    for (i = 0; i < MAX_XPAD_NUM; i++) {
+      uint8_t packet[VIEWER_PACKET_SIZE];
+      VIEWER_STATE_t state;
+      block(viewer_mutex);
+      state = viewer_state[i];
+      unblock(viewer_mutex);
+      if (!state.connected) {
+        continue;
+      }
+      memset(packet, 0, sizeof(packet));
+      packet[0] = 'X'; packet[1] = 'P'; packet[2] = 'V'; packet[3] = '3';
+      packet[4] = 1;
+      packet[5] = (uint8_t)i;
+      packet[6] = 1;
+      packet[8] = (uint8_t)(state.buttons & 0xff);
+      packet[9] = (uint8_t)(state.buttons >> 8);
+      packet[10] = state.lt; packet[11] = state.rt;
+      packet[12] = state.lx; packet[13] = state.ly;
+      packet[14] = state.rx; packet[15] = state.ry;
+      packet[16] = (uint8_t)(viewer_sequence[i] & 0xff);
+      packet[17] = (uint8_t)(viewer_sequence[i] >> 8);
+      viewer_sequence[i]++;
+      sendto(sock, packet, sizeof(packet), MSG_DONTWAIT,
+             (struct sockaddr *)&dest, sizeof(dest));
+    }
+  }
+  if (sock >= 0) {
+    socketclose(sock);
+  }
+  sys_ppu_thread_exit(0);
+}
+
 // take a 'pending' reference for an async USBD request about to be
 // submitted; refused (returns 0) once the unit is being freed
 static int32_t unit_submit_begin(XPAD_UNIT_t *unit) {
@@ -1026,6 +1971,11 @@ static void data_transfer_done(int32_t result, int32_t count, void *arg) {
   unsigned char *xpadbuf;
   int32_t log_first = 0, log_err = 0;
   uint16_t vid, pid;
+  uint8_t raw_log_buf[20], translated[20];
+  unsigned char *input = unit->data;
+  int original_count = count, queue = result == CELL_OK;
+  int32_t raw_log_len = 0;
+  int32_t raw_log_count = 0;
 
   block(unit->rb_mutex);
   if (unit->closing) {
@@ -1038,13 +1988,90 @@ static void data_transfer_done(int32_t result, int32_t count, void *arg) {
       unit->dbg_first_in = 1;
       log_first = 1;
     }
+    if (count > 0 && unit->vid == 0x3537 && unit->dbg_raw_count < 10) {
+      unit->dbg_raw_count++;
+      raw_log_count = count;
+      raw_log_len = (count < 20) ? count : 20;
+      memcpy(raw_log_buf, unit->data, raw_log_len);
+    }
   } else if (unit->dbg_err_count < 5) {
     // a failing or resetting device shows up here; cap the log lines so a
     // dying dongle cannot flood the log
     unit->dbg_err_count++;
     log_err = 1;
   }
-  if (result == CELL_OK && unit->rblen < RINGBUF_SIZE) {
+
+  if (result == CELL_OK) unit->failures = 0;
+  else if (unit->failures < 5) unit->failures++;
+  if (queue && unit->nova) {
+    if (unit->pid == 0x1041) {
+      queue = nova_decode(&unit->map, input, count, translated);
+      input = translated;
+      count = sizeof(translated);
+    } else {
+      queue = count >= 20 && input[0] == 0 && input[1] == 20;
+    }
+  }
+
+  /* The worker consumes only the newest wired report. Remember press edges
+     and trigger peaks that may have appeared and disappeared between two
+     2 ms worker ticks so short inputs are still exposed for one update. */
+  if (queue && unit->xtype == XTYPE_XBOX360 &&
+      count >= (int32_t)sizeof(XBOX360_IN_REPORT)) {
+    XBOX360_IN_REPORT *edge_report = (XBOX360_IN_REPORT *)input;
+    if (edge_report->header.command == inReport &&
+        edge_report->header.size == sizeof(XBOX360_IN_REPORT)) {
+      uint16_t buttons = edge_report->buttons;
+      unit->pending_press_edges |= (buttons & ~unit->producer_buttons);
+      unit->producer_buttons = buttons;
+      if (edge_report->trigL > unit->pending_trig_l) {
+        unit->pending_trig_l = edge_report->trigL;
+      }
+      if (edge_report->trigR > unit->pending_trig_r) {
+        unit->pending_trig_r = edge_report->trigR;
+      }
+    }
+  }
+
+  /* Sony reports also use the newest-state path. Preserve quick face,
+     shoulder, stick, PS and touchpad clicks (the d-pad's hat nibble is
+     intentionally excluded because it is an encoded direction, not bits). */
+  if (result == CELL_OK && (unit->xtype == PTYPE_PS4 || unit->xtype == PTYPE_PS5)) {
+    uint8_t *raw = unit->data;
+    uint8_t *buttons = NULL;
+    uint8_t trig_l = 0, trig_r = 0;
+    uint32_t button_bits;
+
+    if (unit->xtype == PTYPE_PS4 && count >= 10 && raw[0] == 0x01) {
+      buttons = &raw[5];
+      trig_l = raw[8];
+      trig_r = raw[9];
+    } else if (unit->xtype == PTYPE_PS5 && count >= 12 && raw[0] == 0x01) {
+      buttons = &raw[8];
+      trig_l = raw[5];
+      trig_r = raw[6];
+    }
+    if (buttons != NULL) {
+      button_bits = (uint32_t)(buttons[0] & 0xf0) |
+                    ((uint32_t)buttons[1] << 8) |
+                    ((uint32_t)buttons[2] << 16);
+      unit->pending_ps_press_edges |= button_bits & ~unit->producer_ps_buttons;
+      unit->producer_ps_buttons = button_bits;
+      if (trig_l > unit->pending_trig_l) unit->pending_trig_l = trig_l;
+      if (trig_r > unit->pending_trig_r) unit->pending_trig_r = trig_r;
+    }
+  }
+
+  /* For wired pads, prefer fresh state when the queue fills instead of
+     discarding the new report and retaining stale movement. */
+  if (queue && unit->xtype != XTYPE_XBOX360W &&
+      unit->rblen >= RINGBUF_SIZE) {
+    if (++unit->rp >= RINGBUF_SIZE) {
+      unit->rp = 0;
+    }
+    unit->rblen--;
+  }
+  if (queue && unit->rblen < RINGBUF_SIZE) {
     xpadbuf = &unit->ringbuf[unit->wp][0];
     xpadbuf[0] = (unsigned char)(++unit->tcount & 0xFF);
     count = (count <= MAX_XPAD_DATA_LEN - 2) ? count : MAX_XPAD_DATA_LEN - 2;
@@ -1052,7 +2079,7 @@ static void data_transfer_done(int32_t result, int32_t count, void *arg) {
       count = 0;
     }
     xpadbuf[1] = (unsigned char)(count & 0xFF); // store the clamped size, readers copy exactly this many bytes
-    memcpy(&xpadbuf[2], unit->data, count);
+    memcpy(&xpadbuf[2], input, count);
     if (++unit->wp >= RINGBUF_SIZE) {
       unit->wp = 0;
     }
@@ -1061,13 +2088,31 @@ static void data_transfer_done(int32_t result, int32_t count, void *arg) {
   unblock(unit->rb_mutex);
   vid = unit->vid;
   pid = unit->pid;
-  data_transfer(unit); // resubmit (takes its own reference)
+  if (!unit->closing) {
+    if (unit->nova ? unit->failures < 5 : result != 0x05) {
+      data_transfer(unit);
+    }
+  }
   unit_submit_end(unit); // this callback's reference
   // log only after dropping the reference (file I/O can be slow and must
   // not extend the window unit_free() waits on); the unit may be freed by
   // now, hence the captured vid/pid locals
   if (log_first) {
-    xlog_dev("first input report received from", vid, pid, count);
+    xlog_dev("first input report received from", vid, pid, original_count);
+  }
+  if (raw_log_len > 0) {
+    char dbg[128], *m = dbg;
+    m = append_str(m, "GameSir raw[pid=");
+    m = append_hex16(m, pid);
+    m = append_str(m, " len=");
+    m = append_int(m, raw_log_count);
+    m = append_str(m, "]:");
+    for (int b = 0; b < raw_log_len; b++) {
+      *m++ = ' ';
+      m = append_hex8(m, raw_log_buf[b]);
+    }
+    *m = 0;
+    xlog(dbg);
   }
   if (log_err) {
     xlog_dev("input transfer error on", vid, pid, result);
@@ -1099,11 +2144,86 @@ static void set_interface_done(int32_t result, int32_t count, void *arg) {
   unit_submit_end(unit);
 }
 
+/* Run the composite device's HID discovery as well as XInput startup.
+ * Interface numbers and descriptor lengths come from the USB config.
+ * The receiver's idle 2106 identity never gets a virtual controller. */
+static void nova_next(XPAD_UNIT_t *unit);
+
+static void nova_control_done(int32_t result, int32_t count, void *arg) {
+  XPAD_UNIT_t *unit = (XPAD_UNIT_t *)arg;
+  if (!unit->closing) {
+    if (unit->step <= unit->hid_count) {
+      if (result) xlog_code("Nova HID descriptor request failed", result);
+      else xlog_code("Nova HID descriptor bytes", count);
+      if (unit->pid == 0x1041 && !result && count <= (int32_t)sizeof(unit->ctrl)) {
+        int i = 0;
+        while (i < count) {
+          char buf[120], *m = append_str(buf, "Nova HID layout ");
+          int end = i + 32;
+          while (i < end && i < count) m = append_hex8(m, unit->ctrl[i++]);
+          xlog(buf);
+        }
+      }
+      if (unit->pid == 0x1041 && !result && count > 0 &&
+          count <= (int32_t)sizeof(unit->ctrl) &&
+          nova_parse(&unit->map, unit->ctrl, count)) {
+        xlog_code("Nova HID gamepad report bits", unit->map.bits);
+        data_transfer(unit);
+      } else {
+        nova_next(unit);
+      }
+    } else {
+      if (result) xlog_code("Nova XInput startup failed", result);
+      else xlog_code("Nova XInput startup bytes", count);
+    }
+  }
+  unit_submit_end(unit);
+}
+
+static void nova_next(XPAD_UNIT_t *unit) {
+  UsbDeviceRequest req;
+  int32_t r;
+  while (!unit->closing) {
+    int i = unit->step++;
+    if (i < unit->hid_count) {
+      req.bmRequestType = 0x81;
+      req.bRequest = USB_REQUEST_GET_DESCRIPTOR;
+      req.wValue = 0x2200;
+      req.wIndex = unit->hid_if[i];
+      req.wLength = unit->hid_length[i];
+    } else if (unit->pid == 0x1040 && i == unit->hid_count) {
+      /* Linux xpad_start_input starts interrupt IN before this read. */
+      req.bmRequestType = 0xc1;
+      req.bRequest = 1;
+      req.wValue = 0x0100;
+      req.wIndex = unit->ifnum;
+      req.wLength = 20;
+    } else {
+      if (unit->pid == 0x1041) xlog("Nova: no supported HID gamepad layout");
+      return;
+    }
+    if (!unit_submit_begin(unit)) return;
+    r = cellUsbdControlTransfer(unit->c_pipe, &req, unit->ctrl, nova_control_done, unit);
+    if (r == CELL_OK) return;
+    unit_submit_end(unit);
+    xlog_code("Nova startup submit failed", r);
+  }
+}
+
 static void set_config_done(int32_t result, int32_t count, void *arg) {
   XPAD_UNIT_t *unit = (XPAD_UNIT_t *)arg;
   (void)count;
   xlog_dev("set_configuration completed for", unit->vid, unit->pid, result);
   if (unit->closing) {
+    unit_submit_end(unit);
+    return;
+  }
+  if (unit->nova) {
+    if (result == CELL_OK) {
+      if (unit->pid == 0x1040) data_transfer(unit);
+      if (unit->pid == 0x2106) xlog("Nova receiver idle, waiting for active identity");
+      nova_next(unit);
+    }
     unit_submit_end(unit);
     return;
   }
@@ -1118,7 +2238,7 @@ static void set_config_done(int32_t result, int32_t count, void *arg) {
 
   // some 2.4GHz dongles only start streaming input after receiving an
   // LED packet once configured, so re-send the assigned LED here
-  if (unit->number >= 0 && handle[unit->number] >= 0 && unit->last_port >= 0) {
+  if (unit->number >= 0 && handle[unit->number] >= 0 && unit->last_port >= 0 && unit->set_led != NULL) {
     unit->set_led(unit, xpad_led[unit->last_port % 4]);
   }
   unit_submit_end(unit);
@@ -1157,6 +2277,10 @@ static void unit_free(XPAD_UNIT_t *unit) {
     // be inside rb_mutex; taking it once ensures the handover completed
     block(unit->rb_mutex);
     unblock(unit->rb_mutex);
+    if (unit->pending > 0) {
+      xlog("USB cancellation delayed, keeping callback storage alive");
+      return;
+    }
     sys_mutex_destroy(unit->rb_mutex);
     _free(unit);
   }
@@ -1214,6 +2338,10 @@ static XPAD_UNIT_t *unit_alloc(int32_t dev_id, int32_t payload, uint8_t ifnum, u
       unit->read_input = xpadw_read_input;
       unit->set_led = xpadw_set_led;
       unit->set_rumble = xpadw_set_rumble;
+    } else if (xtype == PTYPE_PS4 || xtype == PTYPE_PS5) {
+      unit->read_input = pspad_read_input;
+      unit->set_led = pspad_set_led;
+      unit->set_rumble = pspad_set_rumble;
     }
     sys_mutex_attribute_initialize(mutex_attr);
     if (sys_mutex_create(&unit->rb_mutex, &mutex_attr) != CELL_OK) {
@@ -1269,6 +2397,7 @@ static int32_t register_ldd_controller(XPAD_UNIT_t *unit) {
   // register ldd controller with custom device capability
   if (handle[unit->number] < 0) {
     capability = 0xFFFF; // CELL_PAD_CAPABILITY_PS3_CONFORMITY | CELL_PAD_CAPABILITY_PRESS_MODE | CELL_PAD_CAPABILITY_HP_ANALOG_STICK | CELL_PAD_CAPABILITY_ACTUATOR;
+    memset(data, 0, sizeof(data));
     sys_pad_dbg_ldd_register_controller(data, (int32_t *)&(handle[unit->number]), 5, (uint32_t)capability << 1);
     //handle[unit->number] = cellPadLddRegisterController();
     sys_timer_usleep(1000*10); // allow some time for ps3 to register ldd controller
@@ -1293,7 +2422,9 @@ static int32_t register_ldd_controller(XPAD_UNIT_t *unit) {
     // set Xbox led corresponding to port number; with more than 4 pads two
     // controllers will show the same LED pattern (there are only 4 LEDs)
     unit->last_port = port;
-    unit->set_led(unit, xpad_led[port%4]);
+    if (unit->set_led != NULL) {
+      unit->set_led(unit, xpad_led[port%4]);
+    }
   }
   return(CELL_PAD_OK);
 }
@@ -1302,6 +2433,9 @@ static int32_t register_ldd_controller(XPAD_UNIT_t *unit) {
 static int32_t unregister_ldd_controller(XPAD_UNIT_t *unit) {
   int32_t r = CELL_PAD_OK;
 
+  if (unit->number >= 0) {
+    viewer_set_connected(unit->number, 0);
+  }
   if (unit->number >= 0 && handle[unit->number] >= 0) {
     if ((r = cellPadLddUnregisterController(handle[unit->number])) == CELL_OK) {
       //xpad_set_led(unit->number, xpad_led[ledBlinkingAll]);
@@ -1329,9 +2463,11 @@ static int32_t create_rumble_queue(void) {
   sys_event_queue_attribute_initialize(attr);
   r = sys_event_queue_create(&rumble_queue, &attr, RUMBLE_IPC_KEY, RUMBLE_QUEUE_DEPTH);
   if (r != CELL_OK) {
+    xlog_code("rumble IPC: named event queue create failed", r);
     return(r);
   }
   rumble_queue_ready = 1;
+  xlog("rumble IPC: named event queue ready");
   return(CELL_OK);
 }
 
@@ -1353,6 +2489,63 @@ static void destroy_rumble_queue(void) {
 // the index cellPadSetActDirect() uses. There is no separate LDD port
 // namespace for the two to drift against, so this equality match is correct
 // by construction (verified against the libpad LDD semantics in RPCS3).
+/* Call with xpad_mutex held. A stop supersedes any queued motor update. */
+static void nova_request_rumble(XPAD_UNIT_t *unit, uint8_t left, uint8_t right) {
+  block(unit->rb_mutex);
+  if (unit->nova_rumble_left != left || unit->nova_rumble_right != right) {
+    unit->nova_rumble_left = left;
+    unit->nova_rumble_right = right;
+    unit->nova_rumble_dirty = 1;
+    unit->nova_rumble_retry_at = 0;
+  }
+  /* Bound a nonzero test command if a game hangs or never sends a stop. */
+  unit->nova_rumble_stop_at = (left || right) ? time_now_usec() + 10000000ULL : 0;
+  unblock(unit->rb_mutex);
+}
+
+static void nova_stop_all_rumble(void) {
+  int i;
+  block(xpad_mutex);
+  for (i = 0; i < MAX_UNIT_NUM; i++) {
+    XPAD_UNIT_t *unit = XPAD.units[i];
+    if (unit && unit->nova && unit->pid == 0x1040)
+      nova_request_rumble(unit, 0, 0);
+  }
+  unblock(xpad_mutex);
+}
+
+static void nova_poll_rumble(XPAD_UNIT_t *unit, uint64_t now) {
+  uint8_t left, right;
+  if (!unit->nova || unit->pid != 0x1040 || !unit->set_rumble || unit->o_pipe < 0)
+    return;
+  block(unit->rb_mutex);
+  if (unit->nova_rumble_stop_at && now >= unit->nova_rumble_stop_at) {
+    unit->nova_rumble_left = unit->nova_rumble_right = 0;
+    unit->nova_rumble_dirty = 1;
+    unit->nova_rumble_stop_at = 0;
+    xlog("Nova rumble timeout: stopping motors");
+  }
+  if (unit->closing || unit->out_busy || !unit->nova_rumble_dirty ||
+      now < unit->nova_rumble_retry_at) {
+    unblock(unit->rb_mutex);
+    return;
+  }
+  left = unit->nova_rumble_left;
+  right = unit->nova_rumble_right;
+  unit->nova_rumble_dirty = 0;
+  unit->nova_rumble_retry_at = now + 50000ULL;
+  unblock(unit->rb_mutex);
+  if (unit->set_rumble(unit, left, right) != CELL_OK) {
+    block(unit->rb_mutex);
+    unit->nova_rumble_dirty = 1;
+    unblock(unit->rb_mutex);
+  } else if (unit->nova_rumble_logs < 20) {
+    unit->nova_rumble_logs++;
+    xlog_code("Nova motor command (port/left/right)",
+              ((unit->last_port + 1) << 16) | (left << 8) | right);
+  }
+}
+
 static void route_rumble(int32_t port, uint8_t lval, uint8_t rval) {
   int32_t i;
   XPAD_UNIT_t *unit;
@@ -1361,11 +2554,70 @@ static void route_rumble(int32_t port, uint8_t lval, uint8_t rval) {
   for (i = 0; i < MAX_UNIT_NUM; i++) {
     if ((unit = XPAD.units[i]) != NULL && unit->number >= 0 &&
         handle[unit->number] >= 0 && unit->last_port == port && unit->set_rumble) {
-      unit->set_rumble(unit, lval, rval);
+      if (unit->nova) nova_request_rumble(unit, lval, rval);
+      else unit->set_rumble(unit, lval, rval);
       break; // ports are unique per pad
     }
   }
   unblock(xpad_mutex);
+}
+
+static uint64_t game_ready_last_notice;
+static uint64_t game_ready_last_file_poll;
+
+static void report_game_ready(int32_t hook_count, uint32_t process_id,
+                              const char *source) {
+  uint64_t now = time_now_usec();
+
+#if XPAD_MANUAL_GAME_LOADER
+  /* An older game module may acknowledge without a PID. While a manual load
+     is pending, its requested PID is the only possible source. */
+  if (process_id == 0) process_id = game_loader_attempted_pid;
+  if (process_id != 0) {
+    game_loader_active_pid = process_id;
+    game_loader_attempted_pid = process_id;
+  }
+#endif
+
+  /* An acknowledgement can arrive through IPC and the marker almost at the
+     same time. Collapse the pair into one toast, but allow a later reload. */
+  if (game_ready_last_notice != 0 &&
+      now - game_ready_last_notice < 2000000ULL) return;
+  game_ready_last_notice = now;
+  if (hook_count >= 4) {
+    show_msg((char *)"XPAD Rev: game module active");
+    xlog(source);
+  } else {
+    show_msg((char *)"XPAD Rev: game module loaded with hook error");
+    xlog_code(source, hook_count);
+  }
+}
+
+/* HEN-safe fallback for builds where syscall 140 refuses a cross-process
+   event-port connection. It runs only four times a second and performs no
+   disk access unless the marker exists. */
+static void poll_game_ready_file(void) {
+  XPAD_GAME_READY_FILE_t ready;
+  uint64_t now = time_now_usec(), nread = 0;
+  int32_t fd, r;
+
+  if (game_ready_last_file_poll != 0 &&
+      now - game_ready_last_file_poll < 250000ULL) return;
+  game_ready_last_file_poll = now;
+  memset(&ready, 0, sizeof(ready));
+  r = cellFsOpen(XPAD_GAME_READY_PATH, CELL_FS_O_RDONLY, &fd, NULL, 0);
+  if (r != CELL_FS_SUCCEEDED) return;
+  r = cellFsRead(fd, &ready, sizeof(ready), &nread);
+  cellFsClose(fd);
+  cellFsUnlink(XPAD_GAME_READY_PATH);
+  if (r != CELL_FS_SUCCEEDED || nread < XPAD_GAME_READY_V1_SIZE ||
+      ready.magic != XPAD_GAME_READY_MAGIC) {
+    xlog("game ready marker: invalid or incomplete; ignored");
+    return;
+  }
+  report_game_ready((int32_t)ready.hook_count,
+                    nread >= sizeof(ready) ? ready.process_id : 0,
+                    "game marker: Bluetooth/rumble module loaded, all hooks active");
 }
 
 // drain any rumble events the game plugin has posted since the last tick and
@@ -1381,12 +2633,411 @@ static void drain_rumble_queue(void) {
     return;
   }
   for (i = 0; i < n; i++) {
+    if (ev[i].data1 == XPAD_EV_GAME_READY) {
+      report_game_ready((int32_t)ev[i].data2, (uint32_t)ev[i].data3,
+                        "game IPC: Bluetooth/rumble module loaded, all hooks active");
+      continue;
+    }
     int32_t port = RUMBLE_EV_PORT(ev[i].data1);
     uint8_t lval = RUMBLE_EV_LVAL(ev[i].data2);
     uint8_t rval = RUMBLE_EV_RVAL(ev[i].data3);
     route_rumble(port, lval, rval);
   }
 }
+
+#if XPAD_MANUAL_GAME_LOADER
+/* -------------------------------------------------------------------------
+ * Explicit, controller-driven game-module loader.
+ *
+ * This is deliberately not auto-injection. The user must hold
+ * SELECT+L3+R3 after the game is already running. That reproduces the safe
+ * timing of a manual webMAN Game Plugins load while removing the PC/PID step.
+ * The potentially blocking LOAD_PROC_MODULE call runs on a disposable thread
+ * so it can never stall the 2 ms USB input worker.
+ * ------------------------------------------------------------------------- */
+#define GAME_LOADER_PAD_POLL_USEC 10000ULL
+#define GAME_LOADER_PID_POLL_USEC 500000ULL
+#define GAME_LOADER_HOLD_USEC     800000ULL
+#define GAME_LOADER_HANG_USEC   15000000ULL
+
+/* Reliable path for controllers owned by XPAD Revolution (XInput and
+   DS4/DualSense over USB). remap_apply() calls this with the physical,
+   normalized state before remapping. It only publishes a tiny request flag;
+   process discovery and LOAD_PROC_MODULE remain outside xpad_mutex. */
+static void manual_loader_feed_normalized(int32_t id, const CellPadData *data) {
+  const uint16_t combo = CELL_PAD_CTRL_SELECT | CELL_PAD_CTRL_L3 | CELL_PAD_CTRL_R3;
+  uint16_t digit1;
+  uint64_t now;
+
+  if (id < 0 || id >= MAX_XPAD_NUM || data == NULL) return;
+  digit1 = data->button[CELL_PAD_BTN_OFFSET_DIGITAL1];
+  if ((digit1 & combo) == combo) {
+    now = time_now_usec();
+    if (game_loader_usb_combo_since[id] == 0) {
+      game_loader_usb_combo_since[id] = now;
+    }
+    if (!game_loader_usb_combo_latched[id] &&
+        now - game_loader_usb_combo_since[id] >= GAME_LOADER_HOLD_USEC) {
+      game_loader_usb_combo_latched[id] = 1;
+      game_loader_usb_request_port = (uint8_t)(id + 1);
+    }
+  } else {
+    game_loader_usb_combo_since[id] = 0;
+    game_loader_usb_combo_latched[id] = 0;
+  }
+}
+
+static int32_t loader_ascii_equal_ci(char a, char b) {
+  if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+  if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+  return(a == b);
+}
+
+static int32_t loader_contains_ci(const char *text, const char *needle) {
+  const char *p, *q, *n;
+
+  if (text == NULL || needle == NULL || *needle == 0) return(0);
+  for (p = text; *p != 0; p++) {
+    q = p;
+    n = needle;
+    while (*q != 0 && *n != 0 && loader_ascii_equal_ci(*q, *n)) {
+      q++;
+      n++;
+    }
+    if (*n == 0) return(1);
+  }
+  return(0);
+}
+
+static int32_t loader_name_is_system(const char *name) {
+  if (name == NULL || *name == 0) return(1);
+  return(loader_contains_ci(name, "vsh") ||
+         loader_contains_ci(name, "sys_") ||
+         loader_contains_ci(name, "default.self"));
+}
+
+static int32_t loader_get_all_pids(uint32_t *pids) {
+  memset(pids, 0, sizeof(uint32_t) * PS3MAPI_MAX_PROC);
+  system_call_3(8, SYSCALL8_OPCODE_PS3MAPI,
+                PS3MAPI_OPCODE_GET_ALL_PROC_PID,
+                (uint64_t)(uint32_t)pids);
+  return((int32_t)p1);
+}
+
+static int32_t loader_get_proc_name(uint32_t pid, char *name) {
+  name[0] = 0;
+  system_call_4(8, SYSCALL8_OPCODE_PS3MAPI,
+                PS3MAPI_OPCODE_GET_PROC_NAME_BY_PID,
+                (uint64_t)pid, (uint64_t)(uint32_t)name);
+  return((int32_t)p1);
+}
+
+static int32_t loader_load_module(uint32_t pid, const char *path) {
+  system_call_6(8, SYSCALL8_OPCODE_PS3MAPI,
+                PS3MAPI_OPCODE_LOAD_PROC_MODULE,
+                (uint64_t)pid, (uint64_t)(uint32_t)path, 0, 0);
+  return((int32_t)p1);
+}
+
+static int32_t loader_pid_present(uint32_t pid, const uint32_t *pids) {
+  int32_t i;
+
+  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
+    if (pids[i] == pid) return(1);
+  }
+  return(0);
+}
+
+/* A retail or homebrew game process exposes an EBOOT path through PS3MAPI.
+   Require that marker instead of guessing among arbitrary non-system PIDs. */
+static uint32_t loader_find_game_process(char *selected_name) {
+  uint32_t pids[PS3MAPI_MAX_PROC];
+  uint32_t selected = 0;
+  char name[256];
+  int32_t i, r;
+
+  selected_name[0] = 0;
+  r = loader_get_all_pids(pids);
+  if (r < 0) {
+    xlog_code("manual loader: get_all_pids failed", r);
+    return(0);
+  }
+  for (i = 0; i < PS3MAPI_MAX_PROC; i++) {
+    if (pids[i] == 0) continue;
+    if (loader_get_proc_name(pids[i], name) < 0) continue;
+    name[sizeof(name) - 1] = 0;
+    if (loader_name_is_system(name) || !loader_contains_ci(name, "EBOOT")) continue;
+
+    /* More than one EBOOT is unusual after a game has settled. Prefer the
+       newest/highest PID, which is the process webMAN presents as current. */
+    if (selected == 0 || pids[i] > selected) {
+      selected = pids[i];
+      strncpy(selected_name, name, 255);
+      selected_name[255] = 0;
+    }
+  }
+  return(selected);
+}
+
+static void loader_show_error(const char *prefix, int32_t code) {
+  char msg[112], *m = msg;
+
+  m = append_str(m, prefix);
+  m = append_str(m, " (0x");
+  m = append_hex32(m, (uint32_t)code);
+  append_str(m, ")");
+  show_msg(msg);
+}
+
+static void manual_game_loader_thread(uint64_t arg) {
+  uint32_t pid = (uint32_t)arg;
+  char name[256];
+  int32_t r;
+
+  name[0] = 0;
+  r = loader_get_proc_name(pid, name);
+  name[sizeof(name) - 1] = 0;
+  if (r < 0 || loader_name_is_system(name) ||
+      !loader_contains_ci(name, "EBOOT")) {
+    xlog_code("manual loader: selected process disappeared or changed", r);
+    game_loader_attempted_pid = 0;
+    game_loader_inflight = 0;
+    show_msg((char *)"XPAD Rev: game process disappeared; try again");
+    sys_ppu_thread_exit(0);
+    return;
+  }
+
+  xlog_proc("manual loader: loading xpad_game.sprx into", name, pid);
+  game_loader_call_t0 = time_now_usec();
+  r = loader_load_module(pid, XPAD_GAME_SPRX_PATH);
+  game_loader_call_t0 = 0;
+  game_loader_inflight = 0;
+  if (r < 0) {
+    game_loader_attempted_pid = 0;
+    xlog_code("manual loader: load_module failed", r);
+    loader_show_error("XPAD Rev: game module load failed", r);
+  } else {
+    xlog_proc("manual loader: LOAD_PROC_MODULE returned OK for", name, pid);
+    /* Final success is announced only by xpad_game's ready marker/IPC after
+       all hooks have actually run. Keep attempted_pid set to prevent a
+       duplicate load if that acknowledgement is delayed or unavailable. */
+  }
+  sys_ppu_thread_exit(0);
+}
+
+static void request_manual_game_load(void) {
+  sys_ppu_thread_t loader_thread;
+  char name[256];
+  uint32_t pid;
+  int32_t r;
+
+  if (game_loader_inflight) {
+    show_msg((char *)"XPAD Rev: game module load already in progress");
+    return;
+  }
+  pid = loader_find_game_process(name);
+  if (pid == 0) {
+    show_msg((char *)"XPAD Rev: no running game process found");
+    xlog("manual loader: hotkey pressed but no EBOOT process was found");
+    return;
+  }
+  if (game_loader_active_pid == pid) {
+    show_msg((char *)"XPAD Rev: game module already active");
+    return;
+  }
+  if (game_loader_attempted_pid == pid) {
+    show_msg((char *)"XPAD Rev: game module was already requested");
+    return;
+  }
+
+  game_loader_attempted_pid = pid;
+  game_loader_inflight = 1;
+  game_loader_hang_logged = 0;
+  show_msg((char *)"XPAD Rev: loading game module...");
+  r = sys_ppu_thread_create(&loader_thread, manual_game_loader_thread,
+                            (uint64_t)pid, 1000, 0x4000,
+                            0,
+                            MANUAL_LOADER_THREAD_NAME);
+  if (r != CELL_OK) {
+    game_loader_inflight = 0;
+    game_loader_attempted_pid = 0;
+    xlog_code("manual loader: thread create failed", r);
+    loader_show_error("XPAD Rev: loader thread failed", r);
+  }
+}
+
+// VSH may release libpad on every game launch. Preserve the existing
+// handle and reapply insertion and port settings after each transition.
+static void nova_refresh_ports(void) {
+  int i;
+  block(xpad_mutex);
+  for (i = 0; i < MAX_XPAD_NUM; i++) {
+    XPAD_UNIT_t *unit = XPAD.pad_unit[i];
+    if (unit && unit->nova && handle[i] >= 0) {
+      uint32_t mode = CELL_PAD_LDD_INSERT_DATA_INTO_GAME_MODE_ON;
+      int port = cellPadLddGetPortNo(handle[i]);
+      sys_pad_dbg_ldd_set_data_insert_mode(handle[i], 0x100, &mode, 4);
+      unit->seen_axes = 0;
+      if (port >= 0 && port < CELL_PAD_MAX_PORT_NUM) {
+        if (unit->last_port != port) nova_request_rumble(unit, 0, 0);
+        unit->last_port = port;
+        xlog_code("Nova restored port", port + 1);
+        xlog_code("Nova port settings result", cellPadSetPortSetting(port,
+                    CELL_PAD_SETTING_PRESS_ON | CELL_PAD_SETTING_SENSOR_ON));
+      } else xlog_code("Nova port query failed", port);
+    }
+  }
+  unblock(xpad_mutex);
+}
+
+static int32_t manual_loader_combo_down(void) {
+  CellPadInfo2 info;
+  CellPadData data;
+  uint16_t combo = CELL_PAD_CTRL_SELECT | CELL_PAD_CTRL_L3 | CELL_PAD_CTRL_R3;
+  uint16_t old_d1, old_d2, new_d1, new_d2;
+  uint32_t connected_mask = 0;
+  int32_t port, r, init_r, down = 0;
+
+  memset(&info, 0, sizeof(info));
+  r = cellPadGetInfo2(&info);
+  if (r == CELL_PAD_ERROR_UNINITIALIZED) {
+    uint64_t now = time_now_usec();
+    if (now < libpad_retry_after) return 0;
+    libpad_retry_after = now + 1000000ULL;
+    init_r = cellPadInit(MAX_XPAD_NUM);
+    xlog_code("manual loader: libpad init attempt", init_r);
+    memset(&info, 0, sizeof(info));
+    r = cellPadGetInfo2(&info);
+    if (r == CELL_PAD_OK) {
+      memset(axes_seen, 0, sizeof(axes_seen));
+      last_pad_mask = 0xffffffffu;
+      nova_refresh_ports();
+    }
+  }
+  if (r != CELL_PAD_OK) {
+    if (!game_loader_libpad_probe_logged) {
+      game_loader_libpad_probe_logged = 1;
+      xlog_code("manual loader: cellPadGetInfo2 failed", r);
+    }
+    return(0);
+  }
+  for (port = 0; port < MAX_XPAD_NUM; port++) {
+    if (info.port_status[port] & CELL_PAD_STATUS_CONNECTED) {
+      connected_mask |= (1U << port);
+    }
+  }
+  if (last_pad_mask != connected_mask) {
+    last_pad_mask = connected_mask;
+    game_loader_libpad_probe_logged = 1;
+    xlog_code("libpad connected mask", (int32_t)connected_mask);
+    for (port = 0; port < MAX_XPAD_NUM; port++) {
+      if (connected_mask & (1U << port)) {
+        xlog_code("libpad port/type/capabilities",
+          ((port+1)<<24) | ((info.device_type[port]&255)<<16) |
+          (info.device_capability[port]&65535));
+      }
+    }
+  }
+  for (port = 0; port < MAX_XPAD_NUM; port++) {
+    if (!(info.port_status[port] & CELL_PAD_STATUS_CONNECTED)) {
+      game_loader_pad_d1[port] = 0;
+      game_loader_pad_d2[port] = 0;
+      continue;
+    }
+    memset(&data, 0, sizeof(data));
+    r = cellPadGetData((uint32_t)port, &data);
+    if (r == CELL_PAD_OK && data.len > 0) {
+      // Observe the VSH libpad readback without polling any extra ports.
+      if (data.len >= 8) {
+        int i;
+        for (i = 0; i < 4; i++) {
+          int value = data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X+i];
+          if (!(axes_seen[port] & (1 << i)) && (value < 32 || value > 224)) {
+            axes_seen[port] |= 1 << i;
+            xlog_code("libpad axes seen (port << 8 | mask)", ((port+1)<<8) | axes_seen[port]);
+          }
+        }
+      }
+      old_d1 = game_loader_pad_d1[port];
+      old_d2 = game_loader_pad_d2[port];
+      new_d1 = data.button[CELL_PAD_BTN_OFFSET_DIGITAL1];
+      new_d2 = data.button[CELL_PAD_BTN_OFFSET_DIGITAL2];
+      game_loader_pad_d1[port] = new_d1;
+      game_loader_pad_d2[port] = new_d2;
+      /* At most twelve breadcrumbs per boot. Packed code is
+         0x00PPDDDD: one-based port, DIGITAL1, DIGITAL2. */
+      if ((new_d1 & combo) != 0 && (new_d1 != old_d1 || new_d2 != old_d2) &&
+          game_loader_libpad_button_logs < 12) {
+        game_loader_libpad_button_logs++;
+        xlog_code("manual loader: libpad target-button sample",
+                  (int32_t)(((uint32_t)(port + 1) << 16) |
+                            ((uint32_t)(new_d1 & 0xff) << 8) |
+                            (uint32_t)(new_d2 & 0xff)));
+      }
+    }
+    if ((game_loader_pad_d1[port] & combo) == combo) {
+      down = 1;
+    }
+  }
+  return(down);
+}
+
+static void poll_manual_game_loader(void) {
+  uint64_t now = time_now_usec();
+  uint32_t tracked, pids[PS3MAPI_MAX_PROC];
+  uint8_t usb_port;
+
+  /* Forget the per-process guard once that game exits, including when a later
+     title reuses the same numeric PID. The XMB gap is much longer than 0.5 s. */
+  if (!game_loader_inflight &&
+      (game_loader_active_pid != 0 || game_loader_attempted_pid != 0) &&
+      (game_loader_last_pid_poll == 0 ||
+       now - game_loader_last_pid_poll >= GAME_LOADER_PID_POLL_USEC)) {
+    game_loader_last_pid_poll = now;
+    tracked = game_loader_active_pid != 0 ?
+              game_loader_active_pid : game_loader_attempted_pid;
+    if (loader_get_all_pids(pids) >= 0 && !loader_pid_present(tracked, pids)) {
+      xlog_code("manual loader: game process exited; loader re-armed for next game",
+                (int32_t)tracked);
+      nova_stop_all_rumble();
+      game_loader_active_pid = 0;
+      game_loader_attempted_pid = 0;
+    }
+  }
+
+  if (game_loader_inflight && !game_loader_hang_logged &&
+      game_loader_call_t0 != 0 &&
+      now - game_loader_call_t0 > GAME_LOADER_HANG_USEC) {
+    game_loader_hang_logged = 1;
+    xlog("manual loader: LOAD_PROC_MODULE stuck >15s; input thread still running");
+  }
+
+  usb_port = game_loader_usb_request_port;
+  if (usb_port != 0) {
+    game_loader_usb_request_port = 0;
+    game_loader_combo_latched = 1; /* suppress a simultaneous libpad copy */
+    game_loader_combo_since = now;
+    xlog_code("manual loader: normalized USB combo accepted on port", usb_port);
+    request_manual_game_load();
+  }
+
+  if (game_loader_last_pad_poll != 0 &&
+      now - game_loader_last_pad_poll < GAME_LOADER_PAD_POLL_USEC) return;
+  game_loader_last_pad_poll = now;
+
+  if (manual_loader_combo_down()) {
+    if (game_loader_combo_since == 0) game_loader_combo_since = now;
+    if (!game_loader_combo_latched &&
+        now - game_loader_combo_since >= GAME_LOADER_HOLD_USEC) {
+      game_loader_combo_latched = 1;
+      request_manual_game_load();
+    }
+  } else {
+    game_loader_combo_since = 0;
+    game_loader_combo_latched = 0;
+  }
+}
+#endif
 
 #if XPAD_AUTO_INJECT
 // --- PS3MAPI auto-injection of the game-process plugin --------------------
@@ -1634,12 +3285,18 @@ static void inject_thread(uint64_t arg) {
 
 void usb_done_cb(int32_t result, int32_t count, void *arg) {
   XPAD_UNIT_t *unit = (XPAD_UNIT_t *)arg;
-  (void)result;
   (void)count;
 
   // LED/rumble out-transfer finished; unit->out_data is free again
   block(unit->rb_mutex);
   unit->out_busy = 0;
+  if (unit->nova && result != CELL_OK && !unit->closing) {
+    unit->nova_rumble_dirty = 1;
+    if (unit->dbg_err_count < 5) {
+      unit->dbg_err_count++;
+      xlog_code("Nova rumble USB completion failed", result);
+    }
+  }
   unit->pending--;
   unblock(unit->rb_mutex);
 }
@@ -1650,7 +3307,7 @@ void usb_done_cb(int32_t result, int32_t count, void *arg) {
 static int32_t write_xpad(XPAD_UNIT_t *unit, uint8_t *data, int32_t len) {
   int32_t r;
 
-  if (len > XPAD_OUT_LEN) {
+  if (unit == NULL || unit->o_pipe < 0 || len > XPAD_OUT_LEN) {
     return(-1);
   }
   block(unit->rb_mutex);
@@ -1683,7 +3340,7 @@ static void notify_pad_connected(XPAD_UNIT_t *unit) {
   char msg[96], *m;
 
   m = msg;
-  m = append_str(m, "XPAD: ");
+  m = append_str(m, "XPAD Rev: ");
   m = append_str(m, unit->name ? unit->name : "Controller");
   m = append_str(m, " (");
   m = append_hex16(m, unit->vid);
@@ -1701,7 +3358,7 @@ static void notify_pad_disconnected(XPAD_UNIT_t *unit) {
   char msg[96], *m;
 
   m = msg;
-  m = append_str(m, "XPAD: ");
+  m = append_str(m, "XPAD Rev: ");
   m = append_str(m, unit->name ? unit->name : "Controller");
   m = append_str(m, " disconnected");
   show_msg(msg);
@@ -1712,41 +3369,49 @@ static int32_t xpad_probe(int32_t dev_id) {
   uint16_t idVendor, idProduct;
   uint32_t i;
   UsbDeviceDescriptor *ddesc;
-  UsbInterfaceDescriptor *idesc;
+  int32_t log_verbose = (dev_id != last_logged_xpad_dev);
 
-  block(xpad_mutex);
-  if (XPAD.n >= MAX_XPAD_NUM) { // no free pad slot
-    unblock(xpad_mutex);
-    xlog("probe rejected: no free pad slot");
-    return(CELL_USBD_PROBE_FAILED);
+  if (log_verbose) {
+    last_logged_xpad_dev = dev_id;
+    char dbg[48], *m = dbg;
+    m = append_str(m, "xpad_probe called, dev_id ");
+    m = append_int(m, dev_id);
+    xlog(dbg);
   }
-  unblock(xpad_mutex);
+
   if ((ddesc = (UsbDeviceDescriptor *)cellUsbdScanStaticDescriptor(dev_id, NULL, USB_DESCRIPTOR_TYPE_DEVICE)) == NULL) {
-    xlog("probe rejected: no device descriptor");
-    return(CELL_USBD_PROBE_FAILED);
-  }
-  idesc = (UsbInterfaceDescriptor *)ddesc;
-  if ((idesc = (UsbInterfaceDescriptor *)cellUsbdScanStaticDescriptor(dev_id, idesc, USB_DESCRIPTOR_TYPE_INTERFACE)) == NULL) {
-    xlog("probe rejected: no interface descriptor");
+    if (log_verbose) xlog("probe rejected: no device descriptor");
     return(CELL_USBD_PROBE_FAILED);
   }
 
   // make sure product id and vendor id are valid
   idVendor = SWAP16(ddesc->idVendor);
   idProduct = SWAP16(ddesc->idProduct);
+  if (log_verbose) {
+    xlog_dev("xpad_probe VID:PID", idVendor, idProduct, 0);
+  }
+
+  block(xpad_mutex);
+  if (XPAD.n >= MAX_XPAD_NUM) { // no free pad slot
+    unblock(xpad_mutex);
+    if (log_verbose) xlog("probe rejected: no free pad slot");
+    return(CELL_USBD_PROBE_FAILED);
+  }
+  unblock(xpad_mutex);
+
   for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
     if (xpad_info[i].vid == idVendor && xpad_info[i].pid == idProduct) {
-      xlog_dev("probe matched (wired)", idVendor, idProduct, 0);
+      if (log_verbose) xlog_dev("probe matched (wired)", idVendor, idProduct, 0);
       return(CELL_USBD_PROBE_SUCCEEDED);
     }
   }
   for (i = 0; i < (uint32_t)extra_count; i++) {
     if (extra_info[i].xtype == XTYPE_XBOX360 && extra_info[i].vid == idVendor && extra_info[i].pid == idProduct) {
-      xlog_dev("probe matched (wired, devices.txt)", idVendor, idProduct, 0);
+      if (log_verbose) xlog_dev("probe matched (wired, devices.txt)", idVendor, idProduct, 0);
       return(CELL_USBD_PROBE_SUCCEEDED);
     }
   }
-  xlog_dev("probe rejected: VID/PID not in wired table", idVendor, idProduct, 0);
+  if (log_verbose) xlog_dev("probe rejected: VID/PID not in wired table", idVendor, idProduct, 0);
   return(CELL_USBD_PROBE_FAILED);
 }
 
@@ -1757,6 +3422,7 @@ static int32_t xpad_attach(int32_t dev_id) {
   UsbInterfaceDescriptor *ifd, *cur_if = NULL, *xin_if = NULL, *first_if = NULL;
   UsbEndpointDescriptor *ed, *ep_in = NULL, *ep_out = NULL, *first_in = NULL, *first_out = NULL;
   XPAD_UNIT_t *unit;
+  int nova;
 
   UsbDeviceDescriptor *ddesc;
   uint16_t idVendor = 0, idProduct = 0;
@@ -1765,6 +3431,7 @@ static int32_t xpad_attach(int32_t dev_id) {
     idVendor = SWAP16(ddesc->idVendor);
     idProduct = SWAP16(ddesc->idProduct);
   }
+  nova = idVendor == 0x3537 && (idProduct == 0x1040 || idProduct == 0x1041 || idProduct == 0x2106);
   xlog_dev("attach starting for", idVendor, idProduct, 0);
   if ((cdesc = (UsbConfigurationDescriptor *) cellUsbdScanStaticDescriptor(dev_id, NULL, USB_DESCRIPTOR_TYPE_CONFIGURATION)) == NULL) {
     xlog("attach failed: no configuration descriptor");
@@ -1778,7 +3445,8 @@ static int32_t xpad_attach(int32_t dev_id) {
   while ((desc = (uint8_t *)cellUsbdScanStaticDescriptor(dev_id, desc, 0)) != NULL) {
     if (desc[1] == USB_DESCRIPTOR_TYPE_INTERFACE) {
       ifd = (UsbInterfaceDescriptor *)desc;
-      if (first_if == NULL) {
+      if (first_if == NULL && (!nova || idProduct == 0x1040 ||
+          (ifd->bInterfaceClass == 3 && ifd->bInterfaceProtocol == 0))) {
         first_if = ifd;
       }
       if (xin_if == NULL &&
@@ -1808,9 +3476,10 @@ static int32_t xpad_attach(int32_t dev_id) {
     }
   }
   if (xin_if == NULL || ep_in == NULL) {
-    // no XInput interface advertised; fall back to the first interface
-    // (the pre-scan behavior, minus the hard 0x81 requirement)
-    xlog("attach: no XInput class interface found, falling back to first interface");
+    if (nova && idProduct == 0x1040) {
+      xlog("Nova: missing XInput interface");
+      return(CELL_USBD_ATTACH_FAILED);
+    }
     xin_if = first_if;
     ep_in = first_in;
     ep_out = first_out;
@@ -1820,6 +3489,7 @@ static int32_t xpad_attach(int32_t dev_id) {
     return(CELL_USBD_ATTACH_FAILED);
   }
   payload = SWAP16(ep_in->wMaxPacketSize);
+  if (nova && (payload < 1 || payload > MAX_XPAD_PAYLOAD)) return CELL_USBD_ATTACH_FAILED;
   {
     char dbg[128], *m = dbg;
     m = append_str(m, "attach: interface ");
@@ -1843,45 +3513,89 @@ static int32_t xpad_attach(int32_t dev_id) {
     xlog("attach failed: unit alloc (out of memory or unit list full)");
     return(CELL_USBD_ATTACH_FAILED);
   }
+  unit->nova = nova;
   unit->vid = idVendor;
   unit->pid = idProduct;
   unit->name = find_device_name(idVendor, idProduct);
+  if (nova) {
+    // Don't write LED packets before SET_CONFIGURATION or to a HID pipe.
+    unit->set_led = NULL;
+    unit->set_rumble = NULL;
+    /* Only the active XInput interface has the Xbox 360 motor protocol.
+       Keep the HID/idle path input-only and never send a startup LED. */
+    if (idProduct == 0x1040 && ep_out != NULL)
+      unit->set_rumble = xpad_set_rumble;
+    else ep_out = NULL;
+    desc = NULL;
+    cur_if = NULL;
+    while ((desc = (uint8_t *)cellUsbdScanStaticDescriptor(dev_id, desc, 0)) != NULL) {
+      if (desc[1] == USB_DESCRIPTOR_TYPE_INTERFACE) cur_if = (UsbInterfaceDescriptor *)desc;
+      if (cur_if && cur_if->bInterfaceClass == 3 && desc[1] == 0x21 &&
+          desc[0] >= 9 && desc[6] == 0x22 && unit->hid_count < 3 &&
+          (idProduct == 0x1040 || cur_if == xin_if)) {
+        uint16_t size = desc[7] | ((uint16_t)desc[8] << 8);
+        if (size && size <= sizeof(unit->ctrl)) {
+          unit->hid_if[unit->hid_count] = cur_if->bInterfaceNumber;
+          unit->hid_length[unit->hid_count++] = size;
+        }
+      }
+    }
+    if (!unit->hid_count && idProduct == 0x1041) {
+      // Some descriptor walkers expose standard descriptors only.
+      unit->hid_if[0] = unit->ifnum;
+      unit->hid_length[0] = sizeof(unit->ctrl);
+      unit->hid_count = 1;
+    }
+    xlog_code("Nova HID descriptor requests", unit->hid_count);
+  }
   if ((unit->c_pipe = cellUsbdOpenPipe(dev_id, NULL)) < 0) {
     xlog_code("attach failed: control pipe open", unit->c_pipe);
     unit_release(unit);
     return(CELL_USBD_ATTACH_FAILED);
   }
-  if ((unit->i_pipe = cellUsbdOpenPipe(dev_id, ep_in)) < 0) {
+  if (!(nova && idProduct == 0x2106) && (unit->i_pipe = cellUsbdOpenPipe(dev_id, ep_in)) < 0) {
     xlog_code("attach failed: IN pipe open", unit->i_pipe);
     unit_release(unit);
     return(CELL_USBD_ATTACH_FAILED);
   }
   if (ep_out != NULL) {
     if ((unit->o_pipe = cellUsbdOpenPipe(dev_id, ep_out)) < 0) {
-      xlog_code("attach failed: OUT pipe open", unit->o_pipe);
-      unit_release(unit);
-      return(CELL_USBD_ATTACH_FAILED);
-    }
-  } else {
-    // no OUT endpoint descriptor found; try the classic addresses
-    ep_in->bEndpointAddress = 0x01; // XBox 360 controller out endpoint
-    if ((unit->o_pipe = cellUsbdOpenPipe(dev_id, ep_in)) < 0) {
-      ep_in->bEndpointAddress = 0x02; // It is 0x02 for some controllers
-      if ((unit->o_pipe = cellUsbdOpenPipe(dev_id, ep_in)) < 0) {
-        xlog_code("attach failed: fallback OUT pipe open", unit->o_pipe);
+      if (nova) {
+        xlog_code("Nova OUT pipe unavailable; input only", unit->o_pipe);
+        unit->set_rumble = NULL;
+      } else {
+        xlog_code("attach failed: OUT pipe open", unit->o_pipe);
         unit_release(unit);
         return(CELL_USBD_ATTACH_FAILED);
       }
     }
+  } else if (!nova) {
+    /* Never invent an OUT address by mutating the IN descriptor. Continue in
+       input-only mode when a device genuinely exposes no interrupt OUT pipe.
+       compatible devices advertise their real OUT endpoint, so descriptor
+       discovery selects the correct address instead of assuming one. */
+    xlog("attach: no interrupt-OUT endpoint; continuing input-only");
   }
 
+  if (nova) {
+    int32_t r = cellUsbdSetPrivateData(dev_id, unit);
+    if (r == CELL_OK && unit_submit_begin(unit)) {
+      r = cellUsbdSetConfiguration(unit->c_pipe, cdesc->bConfigurationValue, set_config_done, unit);
+      if (r == CELL_OK) return CELL_USBD_ATTACH_SUCCEEDED;
+      unit_submit_end(unit);
+      cellUsbdSetPrivateData(dev_id, NULL);
+    }
+    xlog_code("Nova configuration submit failed", r);
+    unit_release(unit);
+    return CELL_USBD_ATTACH_FAILED;
+  }
   // endpoint found; a wired pad is only useful with an LDD pad behind it,
   // so claim the pad slot and register before starting configuration
   block(xpad_mutex);
   if (register_ldd_controller(unit) != CELL_PAD_OK) {
     unblock(xpad_mutex);
     unit_release(unit);
-    show_msg((char *)"XPAD: no free pad slot for new controller");
+    show_msg((char *)"XPAD Rev: no free pad slot for new controller");
     return(CELL_USBD_ATTACH_FAILED);
   }
   unblock(xpad_mutex);
@@ -1917,9 +3631,12 @@ static int32_t xpad_detach(int32_t dev_id) {
   if (unit->unit_idx >= 0 && unit->unit_idx < MAX_UNIT_NUM && XPAD.units[unit->unit_idx] == unit) {
     XPAD.units[unit->unit_idx] = NULL;
   }
+  int connected = unit->number >= 0;
   unregister_ldd_controller(unit);
   unblock(xpad_mutex);
-  notify_pad_disconnected(unit);
+  if (connected) notify_pad_disconnected(unit);
+  if (dev_id == last_logged_xpad_dev) last_logged_xpad_dev = -1;
+  if (dev_id == last_logged_pspad_dev) last_logged_pspad_dev = -1;
   unit_free(unit);
   return(CELL_USBD_DETACH_SUCCEEDED);
 }
@@ -1941,7 +3658,53 @@ static int32_t xpad_detach_all(void) {
   return(CELL_USBD_DETACH_SUCCEEDED);
 }
 
-static void xpad_read_report(int32_t id, uint8_t *readBuf) {
+// Nova only. Preserve both analog sticks by default. A deliberate hold
+// switches the left stick to digital directions for D-pad-only games.
+static void nova_game_input(XPAD_UNIT_t *unit, CellPadData *data) {
+  uint16_t *b = data->button;
+  uint16_t shoulders = CELL_PAD_CTRL_L1 | CELL_PAD_CTRL_R1;
+  int i;
+  b[1] = 0x70 | (data->len / 2);
+  if (b[CELL_PAD_BTN_OFFSET_DIGITAL1] == CELL_PAD_CTRL_SELECT &&
+      b[CELL_PAD_BTN_OFFSET_DIGITAL2] == shoulders) {
+    uint64_t now = time_now_usec();
+    if (!unit->fight_since) unit->fight_since = now;
+    if (!unit->fight_latched && now - unit->fight_since >= 1000000ULL) {
+      unit->fight_latched = 1;
+      unit->fight_mode ^= 1;
+      show_msg(unit->fight_mode ? "Nova: left stick = D-pad" : "Nova: analog sticks");
+    }
+    remap_clear_digital_source(data, REMAP_SELECT);
+    remap_clear_digital_source(data, REMAP_L1);
+    remap_clear_digital_source(data, REMAP_R1);
+  } else {
+    unit->fight_since = 0;
+    unit->fight_latched = 0;
+  }
+  for (i = 0; i < 4; ++i) {
+    int value = b[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X + i];
+    if (!(unit->seen_axes & (1 << i)) && (value < 32 || value > 224)) {
+      unit->seen_axes |= 1 << i;
+      xlog_code("Nova mapped axes seen (RX=1 RY=2 LX=4 LY=8)", unit->seen_axes);
+    }
+  }
+  if (unit->fight_mode) {
+    int x = b[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X], y = b[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y];
+    int d = b[CELL_PAD_BTN_OFFSET_DIGITAL1];
+    if (!(d & (CELL_PAD_CTRL_LEFT | CELL_PAD_CTRL_RIGHT))) {
+      if (x <= 72) remap_write_digital(data, REMAP_DPAD_LEFT, 255);
+      if (x >= 184) remap_write_digital(data, REMAP_DPAD_RIGHT, 255);
+    }
+    if (!(d & (CELL_PAD_CTRL_UP | CELL_PAD_CTRL_DOWN))) {
+      if (y <= 72) remap_write_digital(data, REMAP_DPAD_UP, 255);
+      if (y >= 184) remap_write_digital(data, REMAP_DPAD_DOWN, 255);
+    }
+    b[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = 128;
+    b[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = 128;
+  }
+}
+
+static int32_t xpad_read_report(int32_t id, uint8_t *readBuf) {
   uint16_t *digit0, *digit1, *digit2,
            *analog_rx, *analog_ry, *analog_lx, *analog_ly,
            *press_l2, *press_r2, *press_l1, *press_r1,
@@ -1951,6 +3714,7 @@ static void xpad_read_report(int32_t id, uint8_t *readBuf) {
   CellPadData data;
 
   report = (XBOX360_IN_REPORT *)readBuf;
+  viewer_update_x360(id, report);
   memset(&data, 0, sizeof(CellPadData));
   data.len = 24;
 
@@ -2025,8 +3789,12 @@ static void xpad_read_report(int32_t id, uint8_t *readBuf) {
   *analog_lx = (report->left.x-0x80) & 0x00FF;
   *analog_ly = ((report->left.y ^ 0xFF)-0x80) & 0x00FF;
 
+  remap_apply(id, &data, 0);
+  xpad_analog_apply(&analog_config, &data);
+  if (XPAD.pad_unit[id] && XPAD.pad_unit[id]->nova)
+    nova_game_input(XPAD.pad_unit[id], &data);
   // send pad data to virtual pad
-  cellPadLddDataInsert(handle[id], &data);
+  return cellPadLddDataInsert(handle[id], &data);
 }
 
 static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data) {
@@ -2040,29 +3808,70 @@ static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data) {
     return(-1);
   }
 
-  // drain the whole ring buffer each tick so a pad reporting faster than
-  // the 10 ms poll rate does not accumulate latency; only the newest
-  // movement report is parsed
+  // Copy the newest report directly and discard stale snapshots. Digital
+  // press edges and trigger peaks observed by the USB callback are merged
+  // into this update before the queue is cleared.
   block(unit->rb_mutex);
-  while (unit->rblen > 0) {
-    xpadbuf = &unit->ringbuf[unit->rp][0];
+  if (unit->rblen > 0) {
+    int32_t latest = unit->wp - 1;
+    if (latest < 0) {
+      latest = RINGBUF_SIZE - 1;
+    }
+    xpadbuf = &unit->ringbuf[latest][0];
     report = (XBOX360_IN_REPORT *)&xpadbuf[2];
     if ((xpadbuf[1] >= sizeof(XBOX360_IN_REPORT)) &&
         (report->header.command == inReport) && (report->header.size == sizeof(XBOX360_IN_REPORT))) {
       memcpy(p, &xpadbuf[2], xpadbuf[1]);
+      report = (XBOX360_IN_REPORT *)p;
+      report->buttons |= (unit->pending_press_edges & ~report->buttons);
+      if (unit->pending_trig_l > report->trigL) {
+        report->trigL = unit->pending_trig_l;
+      }
+      if (unit->pending_trig_r > report->trigR) {
+        report->trigR = unit->pending_trig_r;
+      }
+      unit->pending_press_edges = 0;
+      unit->pending_trig_l = 0;
+      unit->pending_trig_r = 0;
       have_report = 1;
     }
-    if (++unit->rp >= RINGBUF_SIZE) {
-      unit->rp = 0;
-    }
-    unit->rblen--;
+    unit->rp = unit->wp;
+    unit->rblen = 0;
   }
   unblock(unit->rb_mutex);
 
   // parse outside the ring-buffer lock so USB completion callbacks
   // are never blocked on cellPadLddDataInsert()
+  // Called with xpad_mutex held. Wait for actual gameplay data.
+  if (have_report && unit->nova && unit->number < 0) {
+    int32_t r = register_ldd_controller(unit);
+    if (r != CELL_PAD_OK) {
+      unregister_ldd_controller(unit);
+      xlog_code("Nova LDD registration failed", r);
+      return -1;
+    }
+    xlog("Nova valid input, virtual pad registered");
+    notify_pad_connected(unit);
+  }
   if (have_report && unit->number >= 0 && handle[unit->number] >= 0) {
-    xpad_read_report(unit->number, p);
+    int32_t r = xpad_read_report(unit->number, p);
+    if (unit->nova && r != unit->insert_error) {
+      uint64_t now = time_now_usec();
+      unit->insert_error = r;
+      if (!r || now - unit->last_error_log > 1000000ULL) {
+        if (r) {
+          unit->last_error_log = now;
+          xlog_code("Nova insertion error", r);
+        } else if (unit->last_error_log) {
+          xlog("Nova data insertion resumed");
+          unit->last_error_log = 0;
+        }
+      }
+    }
+    if (unit->nova && !unit->insert_logged) {
+      unit->insert_logged = 1;
+      xlog_code("Nova first cellPadLddDataInsert", r);
+    }
   }
   return(0);
 }
@@ -2084,7 +3893,291 @@ static int32_t xpad_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
   }
   return(CELL_OK);
 }
-// end of wired controller specific methods 
+// end of wired controller specific methods
+
+// start of wired Sony controller specific methods
+static int32_t pspad_type_for_device(uint16_t vid, uint16_t pid) {
+  int32_t i;
+
+  for (i = 0; i < MAX_PSPAD_DEV_NUM; i++) {
+    if (pspad_info[i].vid == vid && pspad_info[i].pid == pid) {
+      return(pspad_info[i].xtype);
+    }
+  }
+  for (i = 0; i < extra_count; i++) {
+    if ((extra_info[i].xtype == PTYPE_PS4 || extra_info[i].xtype == PTYPE_PS5) &&
+        extra_info[i].vid == vid && extra_info[i].pid == pid) {
+      return(extra_info[i].xtype);
+    }
+  }
+  return(-1);
+}
+
+static int32_t pspad_probe(int32_t dev_id) {
+  UsbDeviceDescriptor *ddesc;
+  uint16_t vid, pid;
+  int32_t log_verbose = (dev_id != last_logged_pspad_dev);
+
+  block(xpad_mutex);
+  if (XPAD.n >= MAX_XPAD_NUM) {
+    unblock(xpad_mutex);
+    return(CELL_USBD_PROBE_FAILED);
+  }
+  unblock(xpad_mutex);
+  ddesc = (UsbDeviceDescriptor *)cellUsbdScanStaticDescriptor(dev_id, NULL, USB_DESCRIPTOR_TYPE_DEVICE);
+  if (ddesc == NULL) return(CELL_USBD_PROBE_FAILED);
+  vid = SWAP16(ddesc->idVendor);
+  pid = SWAP16(ddesc->idProduct);
+  if (log_verbose) {
+    last_logged_pspad_dev = dev_id;
+    xlog_dev("pspad_probe VID:PID", vid, pid, 0);
+  }
+  if (pspad_type_for_device(vid, pid) < 0) return(CELL_USBD_PROBE_FAILED);
+  if (log_verbose) xlog_dev("probe matched (Sony HID)", vid, pid, 0);
+  return(CELL_USBD_PROBE_SUCCEEDED);
+}
+
+static int32_t pspad_attach(int32_t dev_id) {
+  uint8_t *desc = NULL;
+  UsbDeviceDescriptor *ddesc;
+  UsbConfigurationDescriptor *cdesc;
+  UsbInterfaceDescriptor *ifd, *cur_if = NULL, *hid_if = NULL;
+  UsbEndpointDescriptor *ed, *ep_in = NULL, *ep_out = NULL;
+  XPAD_UNIT_t *unit;
+  uint16_t vid, pid;
+  int32_t xtype, payload;
+
+  ddesc = (UsbDeviceDescriptor *)cellUsbdScanStaticDescriptor(dev_id, NULL, USB_DESCRIPTOR_TYPE_DEVICE);
+  cdesc = (UsbConfigurationDescriptor *)cellUsbdScanStaticDescriptor(dev_id, NULL, USB_DESCRIPTOR_TYPE_CONFIGURATION);
+  if (ddesc == NULL || cdesc == NULL) return(CELL_USBD_ATTACH_FAILED);
+  vid = SWAP16(ddesc->idVendor);
+  pid = SWAP16(ddesc->idProduct);
+  xtype = pspad_type_for_device(vid, pid);
+  if (xtype < 0) return(CELL_USBD_ATTACH_FAILED);
+
+  while ((desc = (uint8_t *)cellUsbdScanStaticDescriptor(dev_id, desc, 0)) != NULL) {
+    if (desc[1] == USB_DESCRIPTOR_TYPE_INTERFACE) {
+      ifd = (UsbInterfaceDescriptor *)desc;
+      cur_if = ifd;
+      if (hid_if == NULL && ifd->bInterfaceClass == 0x03) {
+        hid_if = ifd;
+      }
+    } else if (desc[1] == USB_DESCRIPTOR_TYPE_ENDPOINT) {
+      ed = (UsbEndpointDescriptor *)desc;
+      if (cur_if == hid_if && (ed->bmAttributes & 0x03) == 0x03) {
+        if ((ed->bEndpointAddress & 0x80) && ep_in == NULL) ep_in = ed;
+        if (!(ed->bEndpointAddress & 0x80) && ep_out == NULL) ep_out = ed;
+      }
+    }
+  }
+  if (hid_if == NULL || ep_in == NULL) {
+    xlog_dev("Sony attach failed: no HID interrupt-IN", vid, pid, 0);
+    return(CELL_USBD_ATTACH_FAILED);
+  }
+  payload = SWAP16(ep_in->wMaxPacketSize);
+  if (payload < 12 || payload > MAX_XPAD_PAYLOAD) {
+    xlog_dev("Sony attach failed: unexpected report size", vid, pid, payload);
+    return(CELL_USBD_ATTACH_FAILED);
+  }
+  unit = unit_alloc(dev_id, payload, hid_if->bInterfaceNumber, hid_if->bAlternateSetting, (uint8_t)xtype);
+  if (unit == NULL) return(CELL_USBD_ATTACH_FAILED);
+  unit->vid = vid;
+  unit->pid = pid;
+  unit->name = find_device_name(vid, pid);
+  if ((unit->c_pipe = cellUsbdOpenPipe(dev_id, NULL)) < 0 ||
+      (unit->i_pipe = cellUsbdOpenPipe(dev_id, ep_in)) < 0) {
+    unit_release(unit);
+    return(CELL_USBD_ATTACH_FAILED);
+  }
+  if (ep_out != NULL && (unit->o_pipe = cellUsbdOpenPipe(dev_id, ep_out)) < 0) {
+    unit_release(unit);
+    return(CELL_USBD_ATTACH_FAILED);
+  }
+
+  block(xpad_mutex);
+  if (register_ldd_controller(unit) != CELL_PAD_OK) {
+    unblock(xpad_mutex);
+    unit_release(unit);
+    show_msg((char *)"XPAD Rev: no free pad slot for Sony controller");
+    return(CELL_USBD_ATTACH_FAILED);
+  }
+  unblock(xpad_mutex);
+  cellUsbdSetPrivateData(dev_id, unit);
+  if (unit_submit_begin(unit)) {
+    int32_t cr = cellUsbdSetConfiguration(unit->c_pipe, cdesc->bConfigurationValue, set_config_done, unit);
+    if (cr != CELL_OK) unit_submit_end(unit);
+  }
+  xlog_dev("Sony HID attached", vid, pid, payload);
+  notify_pad_connected(unit);
+  return(CELL_USBD_ATTACH_SUCCEEDED);
+}
+
+static int32_t pspad_detach(int32_t dev_id) {
+  return(xpad_detach(dev_id));
+}
+
+static int32_t pspad_detach_all(void) {
+  int32_t i;
+  XPAD_UNIT_t *unit;
+
+  block(xpad_mutex);
+  for (i = 0; i < MAX_UNIT_NUM; i++) {
+    unit = XPAD.units[i];
+    if (unit != NULL && (unit->xtype == PTYPE_PS4 || unit->xtype == PTYPE_PS5)) {
+      XPAD.units[i] = NULL;
+      unregister_ldd_controller(unit);
+      unit_free(unit);
+    }
+  }
+  unblock(xpad_mutex);
+  return(CELL_USBD_DETACH_SUCCEEDED);
+}
+
+static void pspad_viewer_update(int32_t id, uint8_t b0, uint8_t b1, uint8_t b2,
+                                uint8_t l2, uint8_t r2, uint8_t lx, uint8_t ly,
+                                uint8_t rx, uint8_t ry) {
+  uint16_t buttons = 0;
+  uint8_t hat = b0 & 0x0f;
+
+  if (hat == 0 || hat == 1 || hat == 7) buttons |= btnDigiUp;
+  if (hat == 1 || hat == 2 || hat == 3) buttons |= btnDigiRight;
+  if (hat == 3 || hat == 4 || hat == 5) buttons |= btnDigiDown;
+  if (hat == 5 || hat == 6 || hat == 7) buttons |= btnDigiLeft;
+  if (b0 & 0x10) buttons |= btnX;
+  if (b0 & 0x20) buttons |= btnA;
+  if (b0 & 0x40) buttons |= btnB;
+  if (b0 & 0x80) buttons |= btnY;
+  if (b1 & 0x01) buttons |= btnShoulderLeft;
+  if (b1 & 0x02) buttons |= btnShoulderRight;
+  if (b1 & 0x10) buttons |= btnBack;
+  if (b1 & 0x20) buttons |= btnStart;
+  if (b1 & 0x40) buttons |= btnHatLeft;
+  if (b1 & 0x80) buttons |= btnHatRight;
+  if (b2 & 0x01) buttons |= btnXbox;
+  block(viewer_mutex);
+  viewer_state[id].buttons = viewer_buttons(buttons);
+  viewer_state[id].lt = l2; viewer_state[id].rt = r2;
+  viewer_state[id].lx = lx; viewer_state[id].ly = ly;
+  viewer_state[id].rx = rx; viewer_state[id].ry = ry;
+  viewer_state[id].connected = 1;
+  unblock(viewer_mutex);
+}
+
+static void pspad_read_report(XPAD_UNIT_t *unit, uint8_t *readBuf) {
+  CellPadData data;
+  uint8_t x, y, rx, ry, l2, r2, b0, b1, b2, hat, touchpad;
+  uint16_t *digit0, *digit1, *digit2;
+
+  if (unit->xtype == PTYPE_PS4) {
+    DS4_USB_REPORT_t *report = (DS4_USB_REPORT_t *)readBuf;
+    x = report->x; y = report->y; rx = report->rx; ry = report->ry;
+    b0 = report->buttons[0]; b1 = report->buttons[1]; b2 = report->buttons[2];
+    l2 = report->z; r2 = report->rz;
+  } else {
+    DS5_USB_REPORT_t *report = (DS5_USB_REPORT_t *)readBuf;
+    x = report->x; y = report->y; rx = report->rx; ry = report->ry;
+    b0 = report->buttons[0]; b1 = report->buttons[1]; b2 = report->buttons[2];
+    l2 = report->z; r2 = report->rz;
+  }
+  touchpad = (b2 & 0x02) ? REMAP_EXTRA_TOUCHPAD : 0;
+  pspad_viewer_update(unit->number, b0, b1, b2, l2, r2, x, y, rx, ry);
+
+  memset(&data, 0, sizeof(data));
+  data.len = 24;
+  digit0 = &data.button[0];
+  digit1 = &data.button[CELL_PAD_BTN_OFFSET_DIGITAL1];
+  digit2 = &data.button[CELL_PAD_BTN_OFFSET_DIGITAL2];
+  data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = x;
+  data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = y;
+  data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = rx;
+  data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = ry;
+  data.button[CELL_PAD_BTN_OFFSET_SENSOR_X] = 0x0200;
+  data.button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = 0x0200;
+  data.button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = 0x0200;
+  data.button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 0x0200;
+
+  hat = b0 & 0x0f;
+  if (hat == 0 || hat == 1 || hat == 7) { *digit1 |= CELL_PAD_CTRL_UP; data.button[CELL_PAD_BTN_OFFSET_PRESS_UP] = 0xff; }
+  if (hat == 1 || hat == 2 || hat == 3) { *digit1 |= CELL_PAD_CTRL_RIGHT; data.button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT] = 0xff; }
+  if (hat == 3 || hat == 4 || hat == 5) { *digit1 |= CELL_PAD_CTRL_DOWN; data.button[CELL_PAD_BTN_OFFSET_PRESS_DOWN] = 0xff; }
+  if (hat == 5 || hat == 6 || hat == 7) { *digit1 |= CELL_PAD_CTRL_LEFT; data.button[CELL_PAD_BTN_OFFSET_PRESS_LEFT] = 0xff; }
+  if (b1 & 0x10) *digit1 |= CELL_PAD_CTRL_SELECT;
+  if (b1 & 0x20) *digit1 |= CELL_PAD_CTRL_START;
+  if (b1 & 0x40) *digit1 |= CELL_PAD_CTRL_L3;
+  if (b1 & 0x80) *digit1 |= CELL_PAD_CTRL_R3;
+  if (b2 & 0x01) *digit0 |= CELL_PAD_CTRL_LDD_PS;
+
+  if (b0 & 0x10) { *digit2 |= CELL_PAD_CTRL_SQUARE; data.button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE] = 0xff; }
+  if (b0 & 0x20) { *digit2 |= CELL_PAD_CTRL_CROSS; data.button[CELL_PAD_BTN_OFFSET_PRESS_CROSS] = 0xff; }
+  if (b0 & 0x40) { *digit2 |= CELL_PAD_CTRL_CIRCLE; data.button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] = 0xff; }
+  if (b0 & 0x80) { *digit2 |= CELL_PAD_CTRL_TRIANGLE; data.button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE] = 0xff; }
+  if (b1 & 0x01) { *digit2 |= CELL_PAD_CTRL_L1; data.button[CELL_PAD_BTN_OFFSET_PRESS_L1] = 0xff; }
+  if (b1 & 0x02) { *digit2 |= CELL_PAD_CTRL_R1; data.button[CELL_PAD_BTN_OFFSET_PRESS_R1] = 0xff; }
+  if ((b1 & 0x04) || l2) *digit2 |= CELL_PAD_CTRL_L2;
+  if ((b1 & 0x08) || r2) *digit2 |= CELL_PAD_CTRL_R2;
+  data.button[CELL_PAD_BTN_OFFSET_PRESS_L2] = l2;
+  data.button[CELL_PAD_BTN_OFFSET_PRESS_R2] = r2;
+
+  remap_apply(unit->number, &data, touchpad);
+  xpad_analog_apply(&analog_config, &data);
+  cellPadLddDataInsert(handle[unit->number], &data);
+}
+
+static int32_t pspad_read_input(XPAD_UNIT_t *unit, void *data) {
+  uint8_t *out = (uint8_t *)data;
+  uint8_t *queued, *buttons;
+  int32_t latest, have_report = 0;
+  uint32_t edges;
+
+  if (unit == NULL) return(-1);
+  block(unit->rb_mutex);
+  if (unit->rblen > 0) {
+    latest = unit->wp - 1;
+    if (latest < 0) latest = RINGBUF_SIZE - 1;
+    queued = &unit->ringbuf[latest][0];
+    if (queued[1] >= 12 && queued[2] == 0x01) {
+      memcpy(out, &queued[2], queued[1]);
+      if (unit->xtype == PTYPE_PS4) {
+        buttons = &out[5];
+        if (unit->pending_trig_l > out[8]) out[8] = unit->pending_trig_l;
+        if (unit->pending_trig_r > out[9]) out[9] = unit->pending_trig_r;
+      } else {
+        buttons = &out[8];
+        if (unit->pending_trig_l > out[5]) out[5] = unit->pending_trig_l;
+        if (unit->pending_trig_r > out[6]) out[6] = unit->pending_trig_r;
+      }
+      edges = unit->pending_ps_press_edges;
+      buttons[0] |= (uint8_t)(edges & 0xf0);
+      buttons[1] |= (uint8_t)(edges >> 8);
+      buttons[2] |= (uint8_t)(edges >> 16);
+      unit->pending_ps_press_edges = 0;
+      unit->pending_trig_l = 0;
+      unit->pending_trig_r = 0;
+      have_report = 1;
+    }
+    unit->rp = unit->wp;
+    unit->rblen = 0;
+  }
+  unblock(unit->rb_mutex);
+  if (have_report && unit->number >= 0 && handle[unit->number] >= 0) {
+    pspad_read_report(unit, out);
+  }
+  return(0);
+}
+
+/* Input-only first pass. Leaving Sony output reports untouched is safer on
+   HEN and still provides the requested remap; rumble/lightbar can be added
+   after the input path has been validated on real hardware. */
+static int32_t pspad_set_led(XPAD_UNIT_t *unit, uint8_t led) {
+  (void)unit; (void)led;
+  return(CELL_OK);
+}
+
+static int32_t pspad_set_rumble(XPAD_UNIT_t *unit, uint8_t lval, uint8_t rval) {
+  (void)unit; (void)lval; (void)rval;
+  return(CELL_OK);
+}
+// end of wired Sony controller specific methods
 
 // start of wireless controller specific methods
 static int32_t get_device_desc(int32_t dev_id, void *p) {
@@ -2206,7 +4299,7 @@ static int xpadw_attach(int32_t dev_id) {
   }
   rname = find_device_name(idVendor, idProduct);
   m = msg;
-  m = append_str(m, "XPAD: ");
+  m = append_str(m, "XPAD Rev: ");
   m = append_str(m, rname ? rname : "Wireless receiver");
   m = append_str(m, " (");
   m = append_hex16(m, idVendor);
@@ -2240,7 +4333,7 @@ static int32_t xpadw_detach(int32_t dev_id) {
   // Xbox wireless receiver has been unplugged
   // disconnect all virtual controllers associated to it
   r = xpadw_detach_all();
-  show_msg((char *)"XPAD: Wireless receiver disconnected");
+  show_msg((char *)"XPAD Rev: Wireless receiver disconnected");
   return(r);
 }
 
@@ -2271,6 +4364,7 @@ static void xpadw_read_report(int32_t id, uint8_t *readBuf) {
   CellPadData data;
 
   report = (XBOX360W_IN_REPORT *)readBuf;
+  viewer_update_x360w(id, report);
   memset(&data, 0, sizeof(CellPadData));
   data.len = 24;
 
@@ -2339,12 +4433,14 @@ static void xpadw_read_report(int32_t id, uint8_t *readBuf) {
   *press_triangle = (report->buttons & btnY) ? 0xFF : 0;
 
   // PS3 pads use 8 bit values for each axis while Xbox pads use 16 bit
-  // convert Xbox analog values for PS3 compatibility 
+  // convert Xbox analog values for PS3 compatibility
   *analog_rx = (report->right.x-0x80) & 0x00FF;
   *analog_ry = ((report->right.y ^ 0xFF)-0x80) & 0x00FF;
   *analog_lx = (report->left.x-0x80) & 0x00FF;
   *analog_ly = ((report->left.y ^ 0xFF)-0x80) & 0x00FF;
 
+  remap_apply(id, &data, 0);
+  xpad_analog_apply(&analog_config, &data);
   // send pad data to virtual pad
   cellPadLddDataInsert(handle[id], &data);
 }
@@ -2396,7 +4492,7 @@ static int32_t xpadw_read_input(XPAD_UNIT_t *unit, void *data) {
       if (register_ldd_controller(unit) == CELL_PAD_OK) {
         notify_pad_connected(unit);
       } else {
-        show_msg((char *)"XPAD: no free pad slot for wireless pad");
+        show_msg((char *)"XPAD Rev: no free pad slot for wireless pad");
       }
     }
   } else if (pending < 0) {
@@ -2451,8 +4547,12 @@ static int32_t check_pad_status(void) {
         if ((unit = XPAD.units[i]) != NULL && unit->number >= 0 && handle[unit->number] >= 0) {
           port = cellPadLddGetPortNo(handle[unit->number]);
           if (port >= 0 && port != unit->last_port) {
+            if (unit->nova) nova_request_rumble(unit, 0, 0);
             unit->last_port = port;
-            unit->set_led(unit, xpad_led[port%4]);
+            if (unit->nova) xlog_code("Nova changed port", port + 1);
+            if (unit->set_led != NULL) {
+              unit->set_led(unit, xpad_led[port%4]);
+            }
           }
         }
       }
@@ -2514,13 +4614,35 @@ static int32_t register_one(CellUsbdLddOps *ops, uint16_t vid, uint16_t pid, con
 static int32_t register_devices(void) {
   int32_t r, i;
 
-  // PRIORITY FIX:
-  // Register user-supplied VID/PIDs FIRST. The PS3 cellUsbd LDD table is small
-  // and the original alpha registered custom devices only after the long
-  // built-in list, so custom devices could be dropped when the table filled.
+  // Sony pads first: their touchpad-capable HID path must fit in the small
+  // extra-LDD table even when the long legacy XInput list is installed.
+  for (i = 0; i < MAX_PSPAD_DEV_NUM; i++) {
+    if ((r = register_one(&pspad_ops, pspad_info[i].vid, pspad_info[i].pid,
+                          pspad_info[i].name, &pspad_lddreg[i])) != CELL_OK) {
+      return(r);
+    }
+  }
+
+  // register wired Xbox controller device types
+  for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
+    if ((r = register_one(&xpad_ops, xpad_info[i].vid, xpad_info[i].pid, xpad_info[i].name, &xpad_lddreg[i])) != CELL_OK) {
+      return(r);
+    }
+  }
+
+  // register wireless Xbox controller device types
+  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
+    if ((r = register_one(&xpadw_ops, xpadw_info[i].vid, xpadw_info[i].pid, xpadw_info[i].name, &xpadw_lddreg[i])) != CELL_OK) {
+      return(r);
+    }
+  }
+
+  // register user-supplied device types
   for (i = 0; i < extra_count; i++) {
     if (extra_info[i].xtype == XTYPE_XBOX360W) {
       r = register_one(&xpadw_ops, extra_info[i].vid, extra_info[i].pid, extra_info[i].name, &extra_lddreg[i]);
+    } else if (extra_info[i].xtype == PTYPE_PS4 || extra_info[i].xtype == PTYPE_PS5) {
+      r = register_one(&pspad_ops, extra_info[i].vid, extra_info[i].pid, extra_info[i].name, &extra_lddreg[i]);
     } else {
       r = register_one(&xpad_ops, extra_info[i].vid, extra_info[i].pid, extra_info[i].name, &extra_lddreg[i]);
     }
@@ -2528,21 +4650,6 @@ static int32_t register_devices(void) {
       return(r);
     }
   }
-
-  // Register wired Xbox/XInput built-ins after custom devices.
-  for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
-    if ((r = register_one(&xpad_ops, xpad_info[i].vid, xpad_info[i].pid, xpad_info[i].name, &xpad_lddreg[i])) != CELL_OK) {
-      return(r);
-    }
-  }
-
-  // Register Microsoft wireless receiver built-ins last.
-  for (i = 0; i < MAX_XPADW_DEV_NUM; i++) {
-    if ((r = register_one(&xpadw_ops, xpadw_info[i].vid, xpadw_info[i].pid, xpadw_info[i].name, &xpadw_lddreg[i])) != CELL_OK) {
-      return(r);
-    }
-  }
-
   return(CELL_OK);
 }
 
@@ -2550,6 +4657,12 @@ static int32_t register_devices(void) {
 static void unregister_devices(void) {
   int32_t i;
 
+  for (i = 0; i < MAX_PSPAD_DEV_NUM; i++) {
+    if (pspad_lddreg[i]) {
+      cellUsbdUnregisterExtraLdd(&pspad_ops);
+      pspad_lddreg[i] = 0;
+    }
+  }
   for (i = 0; i < MAX_XPAD_DEV_NUM; i++) {
     if (xpad_lddreg[i]) {
       cellUsbdUnregisterExtraLdd(&xpad_ops);
@@ -2566,6 +4679,8 @@ static void unregister_devices(void) {
     if (extra_lddreg[i]) {
       if (extra_info[i].xtype == XTYPE_XBOX360W) {
         cellUsbdUnregisterExtraLdd(&xpadw_ops);
+      } else if (extra_info[i].xtype == PTYPE_PS4 || extra_info[i].xtype == PTYPE_PS5) {
+        cellUsbdUnregisterExtraLdd(&pspad_ops);
       } else {
         cellUsbdUnregisterExtraLdd(&xpad_ops);
       }
@@ -2592,12 +4707,21 @@ static int32_t init_usb(void) {
     xlog_code("init_usb: mutex create failed", r);
     return(r);
   }
+  if ((r = sys_mutex_create(&viewer_mutex, &mutex_attr)) != CELL_OK) {
+    xlog_code("init_usb: viewer mutex create failed", r);
+    sys_mutex_destroy(xpad_mutex);
+    return(r);
+  }
+  memset(viewer_state, 0, sizeof(viewer_state));
+  memset(viewer_sequence, 0, sizeof(viewer_sequence));
 
   // initialize all controller handlers
   memset(handle, -1, sizeof(int32_t) * CELL_PAD_MAX_PORT_NUM);
 
   // pick up user-supplied VID/PIDs before registering anything
   load_extra_devices();
+  load_remap_config();
+  load_analog_config();
 
   memset(&XPAD, 0, sizeof(XPAD));
 
@@ -2621,7 +4745,9 @@ static int32_t init_usb(void) {
     xlog_code("init_usb: registration aborted", r);
     xpad_detach_all();
     xpadw_detach_all();
+    pspad_detach_all();
     unregister_devices();
+    sys_mutex_destroy(viewer_mutex);
     sys_mutex_destroy(xpad_mutex);
     return(r);
   }
@@ -2637,6 +4763,7 @@ static int32_t init_usb(void) {
   // best-effort: a failure here only means rumble is unavailable, so it must
   // not abort USB init (input still works)
   create_rumble_queue();
+
   return(CELL_OK);
 }
 
@@ -2652,12 +4779,15 @@ static int32_t shutdown_usb(void) {
   if ((r = sys_mutex_destroy(xpad_mutex)) != CELL_OK) {
     return(r);
   }
+  if ((r = sys_mutex_destroy(viewer_mutex)) != CELL_OK) {
+    return(r);
+  }
   return(CELL_OK);
 }
 
-static int xpadd_thread(uint64_t arg) {
+static void xpadd_thread(uint64_t arg) {
   unsigned char xpad_data[MAX_XPAD_DATA_LEN];
-  int32_t i, r;
+  int32_t i, r, status_tick = 0;
   XPAD_UNIT_t *unit;
 #if XPAD_AUTO_INJECT
   uint64_t t0;
@@ -2685,7 +4815,7 @@ static int xpadd_thread(uint64_t arg) {
     // that does nothing
     char msg[96], *m;
     m = msg;
-    m = append_str(m, "XPAD: USB init failed (0x");
+    m = append_str(m, "XPAD Rev: USB init failed (0x");
     m = append_hex32(m, (uint32_t)r);
     if (reg_fail_vid != 0 || reg_fail_pid != 0) {
       m = append_str(m, " at ");
@@ -2696,13 +4826,14 @@ static int xpadd_thread(uint64_t arg) {
     m = append_str(m, "), plugin inactive");
     show_msg(msg);
     sys_ppu_thread_exit(0);
+    return;
   }
-  show_msg((char *)"XPAD Loaded!");
+  show_msg((char *)"XPAD Nova R10 rumble test Loaded!");
   xlog_code("USB init OK, entering poll loop; conflicts skipped", reg_conflicts);
   if (extra_count > 0 || extra_skipped > 0) {
     char msg[96], *m;
     m = msg;
-    m = append_str(m, "XPAD: ");
+    m = append_str(m, "XPAD Rev: ");
     m = append_int(m, extra_count);
     m = append_str(m, " custom device(s) loaded");
     if (extra_skipped > 0) {
@@ -2712,7 +4843,42 @@ static int xpadd_thread(uint64_t arg) {
     }
     show_msg(msg);
   }
+  if (remap_config.loaded) {
+    char msg[96], *m;
+    m = msg;
+    m = append_str(m, "XPAD Rev: remap profile ");
+    m = append_int(m, remap_config.profile);
+    m = append_str(m, remap_config.enabled ? " enabled (" : " ready, disabled (");
+    m = append_int(m, remap_config.rules);
+    m = append_str(m, " rule(s))");
+    show_msg(msg);
+  } else if (remap_config.profile > 0) {
+    show_msg((char *)"XPAD Rev: selected remap profile has no valid rules");
+  }
+  if (analog_config.enabled) {
+    char msg[80], *m;
+    m = msg;
+    m = append_str(m, "XPAD Rev: analog DS3 curve enabled (");
+    m = append_int(m, analog_config.saturation);
+    m = append_str(m, "% saturation)");
+    show_msg(msg);
+  }
   running = 1;
+#if !XPAD_AUTO_INJECT
+  xlog("HEN-safe build: automatic game injection disabled; explicit controller loader only");
+  xlog("HEN-safe VSH remapper active; no DEX/game-process hook is used");
+#endif
+#if XPAD_MANUAL_GAME_LOADER
+  xlog("XPAD Revolution Nova R10 manual game loader armed: normalized USB + libpad BT, hold SELECT+L3+R3 for 0.8s");
+#endif
+  if (sys_ppu_thread_create(&viewer_thread_id, viewer_network_thread, NULL, 1000,
+                            0x10000, SYS_PPU_THREAD_CREATE_JOINABLE,
+                            VIEWER_THREAD_NAME) != CELL_OK) {
+    viewer_thread_id = (sys_ppu_thread_t)-1;
+    xlog("viewer: network thread create failed; controller input remains active");
+  } else {
+    xlog("viewer: automatic PC discovery listening on UDP 39001");
+  }
 #if XPAD_AUTO_INJECT
   // Auto-injection is opt-in (the LOADER-WEDGE FIX note above): a hung
   // LOAD_PROC_MODULE wedges the lv2 loader and freezes every subsequent
@@ -2733,19 +4899,27 @@ static int xpadd_thread(uint64_t arg) {
   }
 #endif
   while (running) {
-    sys_timer_usleep(1000 * 10);
+    sys_timer_usleep(1000 * 2); /* 2 ms / 500 Hz input worker. */
     block(xpad_mutex);
     for (i = 0; i < MAX_UNIT_NUM; i++) {
       if ((unit = XPAD.units[i]) != NULL) {
         unit->read_input(unit, xpad_data);
+        if (unit->nova) nova_poll_rumble(unit, time_now_usec());
       }
     }
-    check_pad_status();
+    if (++status_tick >= 6) {
+      check_pad_status(); /* Keep port/LED housekeeping near 12 ms. */
+      status_tick = 0;
+    }
     unblock(xpad_mutex);
 
     // forward rumble events from the game-process plugin to the USB pads
     // (route_rumble() takes xpad_mutex itself, so drain outside the lock)
     drain_rumble_queue();
+    poll_game_ready_file();
+#if XPAD_MANUAL_GAME_LOADER
+    poll_manual_game_loader();
+#endif
 
 #if XPAD_AUTO_INJECT
     // watchdog the injection thread: if a load_module call has been in flight
@@ -2761,11 +4935,16 @@ static int xpadd_thread(uint64_t arg) {
   }
 
   // exiting...
+  if (viewer_thread_id != (sys_ppu_thread_t)-1) {
+    uint64_t viewer_exit_code;
+    sys_ppu_thread_join(viewer_thread_id, &viewer_exit_code);
+    viewer_thread_id = (sys_ppu_thread_t)-1;
+  }
   xpad_detach_all();
   xpadw_detach_all();
+  pspad_detach_all();
   shutdown_usb();
   sys_ppu_thread_exit(0);
-  return(0);
 }
 
 int xpadd_start(uint64_t arg) {

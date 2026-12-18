@@ -1,0 +1,27 @@
+# GameSir Nova Lite (T4N) - stick settings
+# Reboot after editing. Set ANALOG_ENABLED to 0 for raw input.
+ANALOG_ENABLED = 1
+
+# Saturation (50-100%). Lower values reach full tilt sooner.
+ANALOG_SATURATION = 80
+# Radial deadzone (0-30%). Increase slightly if a stick drifts.
+ANALOG_DEADZONE = 4
+
+# AUTO avoids applying a second curve to the Nova Lite in games.
+ANALOG_GAME_MODE = AUTO
+ANALOG_PORT_MASK = 1
+ANALOG_SPOOF_PAD_INFO = 1
+
+# Change these only if you measured your own controller.
+ANALOG_LX_MIN = 0
+ANALOG_LX_CENTER = 128
+ANALOG_LX_MAX = 255
+ANALOG_LY_MIN = 0
+ANALOG_LY_CENTER = 128
+ANALOG_LY_MAX = 255
+ANALOG_RX_MIN = 0
+ANALOG_RX_CENTER = 128
+ANALOG_RX_MAX = 255
+ANALOG_RY_MIN = 0
+ANALOG_RY_CENTER = 128
+ANALOG_RY_MAX = 255

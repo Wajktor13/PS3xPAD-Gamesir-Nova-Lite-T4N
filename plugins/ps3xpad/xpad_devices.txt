@@ -1,0 +1,9 @@
+# GameSir Nova Lite (T4N) with the original 2.4 GHz receiver
+# The plugin already knows these USB IDs. No manual entries are needed.
+# 3537:2106  Receiver waiting for the controller
+# 3537:1040  XInput (use this mode)
+# 3537:1041  HID (switch back to XInput)
+#
+# The receiver uses the wired XInput protocol over USB.
+# Format: VID, PID, NAME, XTYPE
+0x3537, 0x1040, GameSir Nova Lite (T4N), XTYPE_XBOX360
