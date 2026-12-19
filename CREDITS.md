@@ -20,7 +20,7 @@ The Nova Lite work builds on years of PS3 controller development. Thank you to t
 
 ## Source and notices
 
-The [boot plugin source](src/ps3) corresponds to Nova R10. The [game plugin source](src/game) preserves R8’s two-player handling and corrects the event port used to send vibration commands to the boot plugin.
+The [boot plugin source](src/ps3) corresponds to Nova R10. The [game plugin source](src/game) corresponds to R11. It preserves R8’s two-player handling and the corrected vibration event port, and adds a solo Controller 3 to Player 1 route for Mortal Kombat NPUB30668.
 
 [ControlStruct.h](src/ps3/ControlStruct.h) is part of Xbox360Controller, copyright © 2006–2013 Colin Munro. Its notice specifies the GNU General Public License, version 2 or later. The [GPL version 2 text](LICENSES/GPL-2.0.txt) is included.
 

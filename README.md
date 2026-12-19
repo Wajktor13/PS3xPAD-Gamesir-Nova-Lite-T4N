@@ -1,6 +1,6 @@
 # GameSir Nova Lite (T4N) on PS3
 
-Use the Nova Lite on the PS3 home screen (XMB) and in games with its **original 2.4 GHz USB receiver**. No separate controller adapter is needed. The included game plugin adds vibration and fixes input in some local multiplayer games.
+Use the Nova Lite on the PS3 home screen (XMB) and in games with its **original 2.4 GHz USB receiver**. No separate controller adapter is needed. The included game plugin adds vibration and fixes input in some games, including solo and local multiplayer combos in Mortal Kombat.
 
 > [!IMPORTANT]
 > **These changes were made exclusively for the GameSir Nova Lite (T4N).** Other gamepads, including other GameSir models, are not guaranteed to work.
@@ -38,7 +38,7 @@ Use the Nova Lite on the PS3 home screen (XMB) and in games with its **original 
 5. Reboot the PS3. Allow about 10 seconds for XPAD to start. Look for `XPAD Nova R10 rumble test Loaded!` or check [the log](#troubleshooting).
 6. Plug in the receiver and turn on the Nova Lite. With XInput active, the light is normally green. Try the D-pad and left stick on the XMB before starting a game.
 
-**Updating this fork?** Back up your settings, replace both SPRX files together at the XMB and reboot. Keep your three text files if you customized them. To check a fresh download, run `sha256sum -c SHA256SUMS` from the extracted folder before editing anything.
+**Updating this fork?** Back up your settings and close any running game. If you already use the R10 boot plugin from this fork, replace only `xpad_game.sprx` at the XMB to upgrade to R11. No reboot is needed for that update. For an older boot plugin, replace both SPRX files at the XMB and reboot. Keep your three text files if you customized them. To check a fresh download, run `sha256sum -c SHA256SUMS` from the extracted folder before editing anything.
 
 ## Controls
 
@@ -63,25 +63,43 @@ Motion controls are unavailable. Face buttons send either zero or full pressure.
 
 Set controller numbers **before launching the game**. On the XMB, use the Nova Lite to open **Settings → Accessory Settings → Reassign Controllers**. The second pad in the multiplayer tests was a PS3-compatible Speedlink with its own receiver.
 
-### Mortal Kombat (2011) · Local 1v1
+### Mortal Kombat (2011)
 
-**Confirmed with the included R10 boot plugin and corrected R8 game plugin.** Both players could move independently and perform Sub-Zero’s Winter Blade. The Nova Lite vibrated.
+The included R10 boot plugin and R11 game plugin have been tested with the digital edition **NPUB30668, version 01.07**. Solo practice and local 1v1 passed Sub-Zero’s Winter Blade combo test, and the Nova Lite vibrated.
 
-1. Connect only two pads. Assign the Speedlink to **Controller 1** and the Nova Lite to **Controller 3**. **Leave Controller 2 empty.**
-2. At the title screen, hold **View + L3 + R3**. The game plugin presents Controller 3 as Player 2. Assigning the Nova Lite directly to Controller 2 caused missed combos in testing.
+**Solo play**
+
+1. Disconnect every other controller and assign the Nova Lite to **Controller 3** at the XMB. Leave slots 1 and 2 empty.
+2. Launch the game and hold **View + L3 + R3** for about one second at the title screen. Wait for the game plugin active message.
+3. Play as Player 1. Use the D-pad for movement if needed, or toggle the left stick to D-pad mode with **View + LB + RB**.
+
+R11 routes Controller 3 to Player 1 in NPUB30668. Other editions of the game have yet to be verified with the solo fix.
+
+**Local 1v1**
+
+1. Connect two pads. Assign the Speedlink to **Controller 1** and the Nova Lite to **Controller 3**. Leave Controller 2 empty.
+2. At the title screen, hold **View + L3 + R3**. The game plugin presents Controller 3 as Player 2.
 3. Press **Menu** on the Nova Lite to join. For left-stick movement, hold **View + LB + RB** until you see `Nova: left stick = D-pad`.
 
-The two-player workaround responds to the controller layout, so it can also activate in other games. Restore normal assignments when you finish.
+Earlier tests using the Nova Lite directly on Controller 1 (solo) or Controller 2 (multiplayer) failed the combo test even though individual button presses reached the game. The cause of the slot-dependent behavior remains unresolved. The multiplayer workaround responds to the controller layout, so it can also activate in other games. Return to normal controller assignments when you finish.
 
-### Other games tested on earlier versions
+### Tested games
 
-These results have yet to be verified with the exact plugin pair in this download.
+All setups below use the original receiver in XInput mode. Analog mode is the default left-stick behavior. To enable or disable D-pad mapping, hold **View + LB + RB** for one second.
 
-| Game | Setup and result |
-| --- | --- |
-| **Warhawk** · Split-screen | Use analog mode, Speedlink **1** and Nova Lite **2**. Keep both connected. Clear any controller warning with the Speedlink. Load the game plugin at the main menu, start a local match with the Speedlink and press **Menu** on the Nova Lite to join. Independent play worked with R7 and the game also worked with R8. |
-| **Need for Speed: Hot Pursuit** · Solo | Use analog mode and assign the Nova Lite to the active player. Solo controls worked with R4. Loading the game plugin enabled vibration in the initial R10 test. |
-| **Sonic & All-Stars Racing Transformed** | Worked with the R8 game plugin loaded. Controller numbers and stick mode were not recorded. |
+| Game | Left stick | Game plugin | Controller setup and test result |
+| --- | --- | --- | --- |
+| **Mortal Kombat (2011)** · Solo | Analog or D-pad mapping for movement | Required | Nova Lite **3**, other controllers disconnected. R11 passed combos, movement and vibration on NPUB30668 01.07. |
+| **Mortal Kombat (2011)** · Local 1v1 | D-pad mapping for fighter movement | Required | Speedlink **1**, Nova Lite **3**, slot 2 empty. Both players performed combos on R11. |
+| **Warhawk** | **D-pad mapping** | Required | Latest test confirms the game works with the game plugin and left stick mapped to the D-pad. For the earlier successful split-screen test on R7/R8, use Speedlink **1**, Nova Lite **2**, clear any controller warning with the Speedlink, start a local match and press **Menu** on the Nova Lite to join. |
+| **Castle Crashers** | Analog (default) | Not needed for tested controls | Worked in the latest test. |
+| **Hotline Miami** | Analog (default) | Not needed for tested controls | Worked in the latest test. |
+| **LittleBigPlanet Karting** | Analog (default) | Not needed for tested controls | Worked in the latest test. |
+| **PlayStation All-Stars Battle Royale** | Analog (default) | Not needed for tested controls | Worked in the latest test. |
+| **Need for Speed: Hot Pursuit** · Solo | Analog | Optional for controls, load for vibration | Solo controls worked with R4. Vibration was confirmed in the initial R10 test. |
+| **Sonic & All-Stars Racing Transformed** | Not recorded | Loaded during test | Worked with the R8 game plugin loaded. Controller numbers were not recorded. |
+
+The latest game tests confirm playable controls in the stated configurations. Multiplayer, vibration and every game mode have not been independently checked for each title. The Need for Speed and Sonic results are from earlier plugin versions.
 
 ## Troubleshooting
 
@@ -110,7 +128,7 @@ A working connection logs `Nova valid input, virtual pad registered` followed by
 <summary><strong>Controls work but vibration or Player 2 does not</strong></summary>
 
 - Check the in-game vibration setting. Load the game plugin at the menu with **View + L3 + R3**. It does not start automatically.
-- Look for `result: all hooks installed` and `rumble IPC: connected to VSH queue` in the game log. For Mortal Kombat, also check for `Two players: controllers 1 and 3`.
+- Look for `result: all hooks installed` and `rumble IPC: connected to VSH queue` in the game log. For Mortal Kombat, check for `MK solo: PS3 Controller 3 to Player 1` in solo play or `Two players: controllers 1 and 3` in local 1v1. The R11 game plugin starts with `XPAD Nova R11 independent pads starting`.
 - If the log is missing or shows a load failure, check both filenames, CFW syscalls and Cobra. Quit and relaunch the game before retrying. Mixing older plugin versions can break vibration or combos.
 
 </details>

@@ -25,4 +25,5 @@
 !/src/game/
 !/src/game/pad_legacy.s
 !/src/game/pad_pair.h
+!/src/game/pad_solo.h
 !/src/game/xpad_game.c

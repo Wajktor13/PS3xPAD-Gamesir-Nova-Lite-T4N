@@ -23,6 +23,7 @@
 #include "../ps3/xpad_analog.h"
 #include "../ps3/xpad_rumble.h"
 #include "pad_pair.h"
+#include "pad_solo.h"
 
 #define XPAD_ANALOG_PATH "/dev_hdd0/plugins/ps3xpad/xpad_analog.txt"
 #define XPAD_GAME_LOG_PATH "/dev_hdd0/plugins/ps3xpad/xpad_game.log"
@@ -190,6 +191,8 @@ static XPAD_ANALOG_CONFIG_t g_analog;
 static CellPadInfo2 g_original_info;
 static uint8_t g_info_valid;
 static PadPair g_pair;
+static PadPair g_solo;
+static uint8_t g_mk_solo;
 static uint8_t g_legacy_game;
 
 static XPAD_OPD_DETOUR_t g_act_detour;
@@ -349,11 +352,15 @@ static void notify_vsh_game_ready(int32_t installed_hooks) {
  * Pad API hooks.
  * ------------------------------------------------------------------------- */
 
+static uint32_t game_source(uint32_t port) {
+  return g_solo.active ? solo_source(&g_solo, port) : pair_source(&g_pair, port);
+}
+
 static int32_t hook_padSetActDirect(uint32_t port_no, CellPadActParam *param) {
   typedef int32_t (*original_t)(uint32_t, CellPadActParam *);
   original_t original = (original_t)(void *)g_act_detour.saved;
 
-  port_no = pair_source(&g_pair, port_no);
+  port_no = game_source(port_no);
   if (param != NULL) {
     rumble_send(port_no, param->motor[1], param->motor[0] ? 0xff : 0x00);
   }
@@ -382,6 +389,19 @@ static int32_t refresh_original_info(void) {
   return result;
 }
 
+/* Keep the title-scoped solo state consistent across both libpad info APIs.
+ * Other games continue to use R8's original legacy/modern distinction. */
+static int mk_update_solo(CellPadInfo2 *info) {
+  int previous = g_solo.active;
+  if (!g_mk_solo || !g_data_detour.opd) {
+    pair_reset(&g_solo);
+    return 0;
+  }
+  if (!solo_info(&g_solo, info)) return 0;
+  if (!previous) game_log("MK solo: PS3 Controller 3 to Player 1", 0);
+  return 1;
+}
+
 static int32_t hook_legacy_padGetInfo(XPAD_LEGACY_PAD_INFO_t *info) {
   typedef int32_t (*original_t)(XPAD_LEGACY_PAD_INFO_t *);
   original_t original = (original_t)(void *)g_legacy_info_detour.saved;
@@ -394,8 +414,11 @@ static int32_t hook_legacy_padGetInfo(XPAD_LEGACY_PAD_INFO_t *info) {
 
   g_legacy_game = 1;
   pair_reset(&g_pair);
-  if (result != CELL_PAD_OK || info == NULL || !g_analog.spoof_pad_info) return result;
-  if (info->system_info & CELL_PAD_INFO_INTERCEPTED) return result;
+  if (result != CELL_PAD_OK || info == NULL || !g_analog.spoof_pad_info ||
+      (info->system_info & CELL_PAD_INFO_INTERCEPTED)) {
+    pair_reset(&g_solo);
+    return result;
+  }
 
   info_result = refresh_original_info();
   if (info_result != CELL_PAD_OK) {
@@ -403,7 +426,20 @@ static int32_t hook_legacy_padGetInfo(XPAD_LEGACY_PAD_INFO_t *info) {
       refresh_error_logged = 1;
       game_log_code("Legacy pad status: modern query failed", info_result);
     }
+    pair_reset(&g_solo);
     return result;
+  }
+  if (g_mk_solo) {
+    CellPadInfo2 physical = g_original_info;
+    if (mk_update_solo(&physical)) {
+      info->max_connect = 2;
+      info->status[0] = CELL_PAD_STATUS_CONNECTED;
+      info->vendor_id[0] = info->vendor_id[2];
+      info->product_id[0] = info->product_id[2];
+      info->status[2] = 0;
+      info->vendor_id[2] = info->product_id[2] = 0;
+      return result;
+    }
   }
 
   // Legacy libio reports a connected LDD as status 5. Warhawk only accepts
@@ -429,6 +465,7 @@ static int32_t hook_padGetInfo2(CellPadInfo2 *info) {
   r = original(info);
   if (r != CELL_PAD_OK || info == NULL) {
     pair_reset(&g_pair);
+    pair_reset(&g_solo);
     g_info_valid = 0;
     return(r);
   }
@@ -439,10 +476,12 @@ static int32_t hook_padGetInfo2(CellPadInfo2 *info) {
   if (!g_legacy_game && g_data_detour.opd != NULL) {
     int was_active = g_pair.active;
     if (pair_info(&g_pair, info)) {
+      pair_reset(&g_solo);
       if (!was_active) game_log("Two players: controllers 1 and 3", 0);
       return r;
     }
   }
+  if (mk_update_solo(info)) return r;
 
   for (port = 0; port < CELL_PAD_MAX_PORT_NUM; port++) {
     if (!port_selected(port)) continue;
@@ -515,9 +554,13 @@ static int32_t hook_padGetData(uint32_t port_no, CellPadData *data) {
   int32_t r;
 
   if (original == NULL) return(CELL_PAD_ERROR_UNINITIALIZED);
-  r = original(pair_source(&g_pair, port_no), data);
+  r = original(game_source(port_no), data);
   if (g_pair.active) {
     pair_data(&g_pair, port_no, r, data);
+    return r;
+  }
+  if (g_solo.active && port_no == 0) {
+    solo_data(&g_solo, port_no, r, data);
     return r;
   }
   {
@@ -551,10 +594,14 @@ static int32_t hook_padGetDataExtra(uint32_t port_no, uint32_t *device_type,
   int32_t r;
 
   if (original == NULL) return(CELL_PAD_ERROR_UNINITIALIZED);
-  r = original(pair_source(&g_pair, port_no), device_type, data);
+  r = original(game_source(port_no), device_type, data);
   if (g_pair.active) {
     if (r == CELL_PAD_OK && port_no == 1 && device_type)
       *device_type = CELL_PAD_DEV_TYPE_STANDARD;
+    return r;
+  }
+  if (g_solo.active && port_no == 0) {
+    if (r == CELL_PAD_OK && device_type) *device_type = CELL_PAD_DEV_TYPE_STANDARD;
     return r;
   }
   if (r == CELL_PAD_OK) {
@@ -611,13 +658,29 @@ static void remove_hooks(void) {
   opd_remove(&g_act_detour);
 }
 
+/* LV2 process PARAM.SFO data contains the running title ID at byte 1.
+ * Limit the solo route to the tested digital edition of Mortal Kombat. */
+static int mk_solo_title(void) {
+  uint8_t params[64] = {0};
+  int32_t result;
+  system_call_1(30, (uint64_t)(uint32_t)params);
+  result = (int32_t)p1;
+  if (result != CELL_OK) {
+    game_log_code("MK solo: process title query failed", result);
+    return 0;
+  }
+  return !memcmp(params + 1, "NPUB30668", sizeof("NPUB30668"));
+}
+
 int xpad_game_start(uint64_t arg) {
   sys_mutex_attribute_t mattr;
   int32_t installed_hooks;
   (void)arg;
 
-  game_log("XPAD Nova R8 independent pads starting", 1);
+  game_log("XPAD Nova R11 independent pads starting", 1);
   pair_reset(&g_pair);
+  pair_reset(&g_solo);
+  g_mk_solo = mk_solo_title();
   g_legacy_game = 0;
   memset(&g_original_info, 0, sizeof(g_original_info));
   memset(g_have_last, 0, sizeof(g_have_last));
