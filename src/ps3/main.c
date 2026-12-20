@@ -156,7 +156,7 @@
 // LOAD_PROC_MODULE fine can restore the old convenience by creating the file.
 #define XPAD_AUTO_INJECT 0 // HEN-safe build: never inject merely because a game appeared
 #define XPAD_MANUAL_GAME_LOADER 1 // explicit SELECT+L3+R3 hold, after the game is ready
-#define XPAD_GAME_SPRX_PATH "/dev_hdd0/plugins/ps3xpad/xpad_game.sprx"
+#include "companion.h"
 // existence of this file enables auto-injection (see LOADER-WEDGE FIX above)
 #define XPAD_INJECT_OPT_IN_PATH "/dev_hdd0/plugins/ps3xpad/xpad_auto_inject.txt"
 
@@ -641,15 +641,14 @@ static volatile uint32_t game_loader_attempted_pid;
 static volatile uint32_t game_loader_active_pid;
 static volatile uint64_t game_loader_call_t0;
 static uint8_t game_loader_hang_logged;
-static uint8_t game_loader_combo_latched;
-static uint64_t game_loader_combo_since;
+static CompanionHold game_loader_pads[MAX_XPAD_NUM];
+static CompanionHold game_loader_usb[MAX_XPAD_NUM];
+static uint64_t game_loader_last_request;
 static uint64_t game_loader_last_pad_poll;
 static uint64_t game_loader_last_pid_poll;
 static uint16_t game_loader_pad_d1[MAX_XPAD_NUM];
 static uint16_t game_loader_pad_d2[MAX_XPAD_NUM];
-static uint64_t game_loader_usb_combo_since[MAX_XPAD_NUM];
-static uint8_t game_loader_usb_combo_latched[MAX_XPAD_NUM];
-static volatile uint8_t game_loader_usb_request_port;
+static uint16_t game_loader_usb_request; /* mode in high byte, one-based slot in low byte */
 static uint8_t game_loader_libpad_probe_logged;
 static uint64_t libpad_retry_after;
 static uint32_t last_pad_mask = 0xffffffffu;
@@ -2290,6 +2289,9 @@ static void unit_free(XPAD_UNIT_t *unit) {
 static void release_pad_slot(XPAD_UNIT_t *unit) {
   if (unit->number >= 0 && unit->number < MAX_XPAD_NUM) {
     if (XPAD.pad_unit[unit->number] == unit) {
+#if XPAD_MANUAL_GAME_LOADER
+      memset(&game_loader_usb[unit->number], 0, sizeof(CompanionHold));
+#endif
       XPAD.pad_unit[unit->number] = NULL;
       XPAD.n--;
     }
@@ -2649,15 +2651,13 @@ static void drain_rumble_queue(void) {
 /* -------------------------------------------------------------------------
  * Explicit, controller-driven game-module loader.
  *
- * This is deliberately not auto-injection. The user must hold
- * SELECT+L3+R3 after the game is already running. That reproduces the safe
- * timing of a manual webMAN Game Plugins load while removing the PC/PID step.
+ * Only load on a deliberate hold after the game is already running.
+ * SELECT+L3+R3 selects R11. SELECT+L3+R1 selects rumble only.
  * The potentially blocking LOAD_PROC_MODULE call runs on a disposable thread
  * so it can never stall the 2 ms USB input worker.
  * ------------------------------------------------------------------------- */
 #define GAME_LOADER_PAD_POLL_USEC 10000ULL
 #define GAME_LOADER_PID_POLL_USEC 500000ULL
-#define GAME_LOADER_HOLD_USEC     800000ULL
 #define GAME_LOADER_HANG_USEC   15000000ULL
 
 /* Reliable path for controllers owned by XPAD Revolution (XInput and
@@ -2665,26 +2665,13 @@ static void drain_rumble_queue(void) {
    normalized state before remapping. It only publishes a tiny request flag;
    process discovery and LOAD_PROC_MODULE remain outside xpad_mutex. */
 static void manual_loader_feed_normalized(int32_t id, const CellPadData *data) {
-  const uint16_t combo = CELL_PAD_CTRL_SELECT | CELL_PAD_CTRL_L3 | CELL_PAD_CTRL_R3;
-  uint16_t digit1;
-  uint64_t now;
-
+  uint8_t mode;
   if (id < 0 || id >= MAX_XPAD_NUM || data == NULL) return;
-  digit1 = data->button[CELL_PAD_BTN_OFFSET_DIGITAL1];
-  if ((digit1 & combo) == combo) {
-    now = time_now_usec();
-    if (game_loader_usb_combo_since[id] == 0) {
-      game_loader_usb_combo_since[id] = now;
-    }
-    if (!game_loader_usb_combo_latched[id] &&
-        now - game_loader_usb_combo_since[id] >= GAME_LOADER_HOLD_USEC) {
-      game_loader_usb_combo_latched[id] = 1;
-      game_loader_usb_request_port = (uint8_t)(id + 1);
-    }
-  } else {
-    game_loader_usb_combo_since[id] = 0;
-    game_loader_usb_combo_latched[id] = 0;
-  }
+  mode = companion_hold(&game_loader_usb[id],
+                        data->button[CELL_PAD_BTN_OFFSET_DIGITAL1],
+                        data->button[CELL_PAD_BTN_OFFSET_DIGITAL2], time_now_usec());
+  if (mode && !game_loader_usb_request)
+    game_loader_usb_request = (uint16_t)((mode << 8) | (id + 1));
 }
 
 static int32_t loader_ascii_equal_ci(char a, char b) {
@@ -2791,13 +2778,15 @@ static void loader_show_error(const char *prefix, int32_t code) {
 
 static void manual_game_loader_thread(uint64_t arg) {
   uint32_t pid = (uint32_t)arg;
+  uint8_t mode = (uint8_t)(arg >> 32);
+  const char *path = companion_path(mode);
   char name[256];
   int32_t r;
 
   name[0] = 0;
   r = loader_get_proc_name(pid, name);
   name[sizeof(name) - 1] = 0;
-  if (r < 0 || loader_name_is_system(name) ||
+  if (!path || r < 0 || loader_name_is_system(name) ||
       !loader_contains_ci(name, "EBOOT")) {
     xlog_code("manual loader: selected process disappeared or changed", r);
     game_loader_attempted_pid = 0;
@@ -2807,9 +2796,11 @@ static void manual_game_loader_thread(uint64_t arg) {
     return;
   }
 
-  xlog_proc("manual loader: loading xpad_game.sprx into", name, pid);
+  xlog_proc(mode == COMPANION_RUMBLE ?
+            "manual loader: loading xpad_rumble.sprx into" :
+            "manual loader: loading xpad_game.sprx into", name, pid);
   game_loader_call_t0 = time_now_usec();
-  r = loader_load_module(pid, XPAD_GAME_SPRX_PATH);
+  r = loader_load_module(pid, path);
   game_loader_call_t0 = 0;
   game_loader_inflight = 0;
   if (r < 0) {
@@ -2818,19 +2809,21 @@ static void manual_game_loader_thread(uint64_t arg) {
     loader_show_error("XPAD Rev: game module load failed", r);
   } else {
     xlog_proc("manual loader: LOAD_PROC_MODULE returned OK for", name, pid);
-    /* Final success is announced only by xpad_game's ready marker/IPC after
-       all hooks have actually run. Keep attempted_pid set to prevent a
-       duplicate load if that acknowledgement is delayed or unavailable. */
+    /* R11 sends the original ready notification. The tested rumble module
+       starts a worker later, so report only that the loader returned. */
+    if (mode == COMPANION_RUMBLE)
+      show_msg((char *)"XPAD: rumble-only module loaded");
   }
   sys_ppu_thread_exit(0);
 }
 
-static void request_manual_game_load(void) {
+static void request_manual_game_load(uint8_t mode) {
   sys_ppu_thread_t loader_thread;
   char name[256];
   uint32_t pid;
   int32_t r;
 
+  if (!companion_path(mode)) return;
   if (game_loader_inflight) {
     show_msg((char *)"XPAD Rev: game module load already in progress");
     return;
@@ -2841,21 +2834,19 @@ static void request_manual_game_load(void) {
     xlog("manual loader: hotkey pressed but no EBOOT process was found");
     return;
   }
-  if (game_loader_active_pid == pid) {
-    show_msg((char *)"XPAD Rev: game module already active");
-    return;
-  }
-  if (game_loader_attempted_pid == pid) {
-    show_msg((char *)"XPAD Rev: game module was already requested");
+  /* The two companions share an actuator hook. Never stack them. */
+  if (game_loader_active_pid == pid || game_loader_attempted_pid == pid) {
+    show_msg((char *)"XPAD: restart game to change companion");
     return;
   }
 
   game_loader_attempted_pid = pid;
   game_loader_inflight = 1;
   game_loader_hang_logged = 0;
-  show_msg((char *)"XPAD Rev: loading game module...");
+  show_msg(mode == COMPANION_RUMBLE ? (char *)"XPAD: loading rumble only..." :
+                                       (char *)"XPAD: loading full R11...");
   r = sys_ppu_thread_create(&loader_thread, manual_game_loader_thread,
-                            (uint64_t)pid, 1000, 0x4000,
+                            ((uint64_t)mode << 32) | pid, 1000, 0x4000,
                             0,
                             MANUAL_LOADER_THREAD_NAME);
   if (r != CELL_OK) {
@@ -2890,13 +2881,14 @@ static void nova_refresh_ports(void) {
   unblock(xpad_mutex);
 }
 
-static int32_t manual_loader_combo_down(void) {
+static uint8_t manual_loader_pad_request(uint64_t sample_time) {
   CellPadInfo2 info;
   CellPadData data;
   uint16_t combo = CELL_PAD_CTRL_SELECT | CELL_PAD_CTRL_L3 | CELL_PAD_CTRL_R3;
   uint16_t old_d1, old_d2, new_d1, new_d2;
   uint32_t connected_mask = 0;
-  int32_t port, r, init_r, down = 0;
+  int32_t port, r, init_r;
+  uint8_t mode, request = 0;
 
   memset(&info, 0, sizeof(info));
   r = cellPadGetInfo2(&info);
@@ -2940,6 +2932,7 @@ static int32_t manual_loader_combo_down(void) {
   }
   for (port = 0; port < MAX_XPAD_NUM; port++) {
     if (!(info.port_status[port] & CELL_PAD_STATUS_CONNECTED)) {
+      memset(&game_loader_pads[port], 0, sizeof(CompanionHold));
       game_loader_pad_d1[port] = 0;
       game_loader_pad_d2[port] = 0;
       continue;
@@ -2975,17 +2968,18 @@ static int32_t manual_loader_combo_down(void) {
                             (uint32_t)(new_d2 & 0xff)));
       }
     }
-    if ((game_loader_pad_d1[port] & combo) == combo) {
-      down = 1;
-    }
+    mode = companion_hold(&game_loader_pads[port], game_loader_pad_d1[port],
+                          game_loader_pad_d2[port], sample_time);
+    if (mode && !request) request = mode;
   }
-  return(down);
+  return request;
 }
 
 static void poll_manual_game_loader(void) {
   uint64_t now = time_now_usec();
   uint32_t tracked, pids[PS3MAPI_MAX_PROC];
-  uint8_t usb_port;
+  uint16_t usb_request;
+  uint8_t mode = COMPANION_NONE;
 
   /* Forget the per-process guard once that game exits, including when a later
      title reuses the same numeric PID. The XMB gap is much longer than 0.5 s. */
@@ -3012,29 +3006,21 @@ static void poll_manual_game_loader(void) {
     xlog("manual loader: LOAD_PROC_MODULE stuck >15s; input thread still running");
   }
 
-  usb_port = game_loader_usb_request_port;
-  if (usb_port != 0) {
-    game_loader_usb_request_port = 0;
-    game_loader_combo_latched = 1; /* suppress a simultaneous libpad copy */
-    game_loader_combo_since = now;
-    xlog_code("manual loader: normalized USB combo accepted on port", usb_port);
-    request_manual_game_load();
+  usb_request = game_loader_usb_request;
+  game_loader_usb_request = 0;
+  if (!game_loader_last_pad_poll ||
+      now - game_loader_last_pad_poll >= GAME_LOADER_PAD_POLL_USEC) {
+    game_loader_last_pad_poll = now;
+    mode = manual_loader_pad_request(now);
   }
-
-  if (game_loader_last_pad_poll != 0 &&
-      now - game_loader_last_pad_poll < GAME_LOADER_PAD_POLL_USEC) return;
-  game_loader_last_pad_poll = now;
-
-  if (manual_loader_combo_down()) {
-    if (game_loader_combo_since == 0) game_loader_combo_since = now;
-    if (!game_loader_combo_latched &&
-        now - game_loader_combo_since >= GAME_LOADER_HOLD_USEC) {
-      game_loader_combo_latched = 1;
-      request_manual_game_load();
-    }
-  } else {
-    game_loader_combo_since = 0;
-    game_loader_combo_latched = 0;
+  if (usb_request) mode = (uint8_t)(usb_request >> 8);
+  /* The same hold may arrive via USB and libpad a few frames apart. */
+  if (mode && (!game_loader_last_request ||
+               now - game_loader_last_request >= GAME_LOADER_HOLD_USEC)) {
+    game_loader_last_request = now;
+    if (usb_request)
+      xlog_code("manual loader: normalized USB combo accepted on port", usb_request & 255);
+    request_manual_game_load(mode);
   }
 }
 #endif
@@ -4828,7 +4814,7 @@ static void xpadd_thread(uint64_t arg) {
     sys_ppu_thread_exit(0);
     return;
   }
-  show_msg((char *)"XPAD Nova R10 rumble test Loaded!");
+  show_msg((char *)"XPAD Nova R12 loaded");
   xlog_code("USB init OK, entering poll loop; conflicts skipped", reg_conflicts);
   if (extra_count > 0 || extra_skipped > 0) {
     char msg[96], *m;
@@ -4869,7 +4855,7 @@ static void xpadd_thread(uint64_t arg) {
   xlog("HEN-safe VSH remapper active; no DEX/game-process hook is used");
 #endif
 #if XPAD_MANUAL_GAME_LOADER
-  xlog("XPAD Revolution Nova R10 manual game loader armed: normalized USB + libpad BT, hold SELECT+L3+R3 for 0.8s");
+  xlog("XPAD Nova R12 manual loader armed: SELECT+L3+R3 full R11, SELECT+L3+R1 rumble only (0.8s)");
 #endif
   if (sys_ppu_thread_create(&viewer_thread_id, viewer_network_thread, NULL, 1000,
                             0x10000, SYS_PPU_THREAD_CREATE_JOINABLE,

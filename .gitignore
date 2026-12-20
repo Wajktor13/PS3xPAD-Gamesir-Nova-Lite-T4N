@@ -11,11 +11,13 @@
 !/plugins/ps3xpad/
 !/plugins/ps3xpad/xpad_vsh_autodiscovery.sprx
 !/plugins/ps3xpad/xpad_game.sprx
+!/plugins/ps3xpad/xpad_rumble.sprx
 !/plugins/ps3xpad/xpad_analog.txt
 !/plugins/ps3xpad/xpad_devices.txt
 !/plugins/ps3xpad/xpad_remap.txt
 !/src/
 !/src/ps3/
+!/src/ps3/companion.h
 !/src/ps3/ControlStruct.h
 !/src/ps3/libc.c
 !/src/ps3/main.c
@@ -27,3 +29,5 @@
 !/src/game/pad_pair.h
 !/src/game/pad_solo.h
 !/src/game/xpad_game.c
+!/src/rumble/
+!/src/rumble/xpad_game.c

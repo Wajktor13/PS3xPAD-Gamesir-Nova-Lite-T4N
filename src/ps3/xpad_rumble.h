@@ -1,23 +1,14 @@
 #ifndef __XPAD_RUMBLE_H__
 #define __XPAD_RUMBLE_H__
 
-// Shared rumble IPC contract between the two plugins that make up ps3xpad's
-// rumble support. Keeping it in one header means the VSH driver and the
-// game-process sender can never drift out of sync on the key or wire format.
+// The boot plugin forwards motor values from one game companion at a time.
+// The R11 companion (xpad_game.sprx) can remap player ports. The rumble-only
+// companion (xpad_rumble.sprx) preserves the original port and sends only
+// motor events. R12 and both companions use the same event queue key.
 //
-//   xpad.sprx       (VSH)  - USB/LDD driver; owns the USB pads. Creates the
-//                            named lv2 event queue below, drains it every
-//                            poll tick and forwards each event to the USB
-//                            rumble command of the pad on that port.
-//   xpad_game.sprx  (game) - loaded into the game process; hooks the pad
-//                            actuator call (cellPadSetActDirect) and, on
-//                            change, connects an event port to RUMBLE_IPC_KEY
-//                            and sends one event per actuator update.
-//
-// This split is required because the OS never delivers cellPadSetActDirect()
-// actuator values to an LDD (virtual) pad, so the driver has no way to see
-// them from VSH; the game-side hook is the only place they are visible.
-// See TODO.md section 8 for the full design and rationale.
+// The virtual controller API accepts input but has no corresponding read
+// for game vibration requests. Each companion captures cellPadSetActDirect
+// inside the game and sends those requests to the boot plugin over IPC.
 
 // lv2 event-queue / event-port IPC key, ASCII "xpadrumb". Non-zero so the
 // queue is an IPC (cross-process) queue that the game side can reach with
@@ -60,9 +51,9 @@ typedef struct xpad_game_ready_file {
 //   data2 = left  / large / low-frequency motor value (0..255)
 //   data3 = right / small / high-frequency motor value (0..255)
 //
-// The one non-rumble event uses:
+// Only the full companion sends a ready event:
 //   data1 = XPAD_EV_GAME_READY
-//   data2 = number of successfully installed game hooks (expected: 4)
+//   data2 = number of successfully installed game hooks (R11 has five)
 //   data3 = PID of the game process that installed them
 //
 // PS3's CellPadActParam exposes motor[0] = small motor (on/off, 0 or 1) and
