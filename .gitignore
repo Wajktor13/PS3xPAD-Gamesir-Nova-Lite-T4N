@@ -22,6 +22,7 @@
 !/src/ps3/libc.c
 !/src/ps3/main.c
 !/src/ps3/nova_hid.h
+!/src/ps3/xbox_series.h
 !/src/ps3/xpad_analog.h
 !/src/ps3/xpad_rumble.h
 !/src/game/
@@ -31,3 +32,9 @@
 !/src/game/xpad_game.c
 !/src/rumble/
 !/src/rumble/xpad_game.c
+!/tests/
+!/tests/run.sh
+!/tests/nova_test.c
+!/tests/series_test.c
+!/tests/usb_mock.py
+!/tests/rumble_mock.py

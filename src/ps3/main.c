@@ -19,6 +19,7 @@
 #include <cell/usbd.h>
 #include <cell/cell_fs.h>
 #include "nova_hid.h"
+#include "xbox_series.h"
 #include "ControlStruct.h"
 #include "xpad_analog.h"
 #include "xpad_rumble.h"
@@ -42,7 +43,7 @@
 #define XPADW_DATA_LEN 0x13+2
 #define MAX_XPAD_PAYLOAD 64 // safe for compatible pads that advertise 64-byte interrupt-IN reports
 #define MAX_XPAD_DATA_LEN (MAX_XPAD_PAYLOAD+2) // +2 for count and size fields
-#define XPAD_OUT_LEN 12 // largest LED/rumble command we send (wireless rumble is 12 bytes)
+#define XPAD_OUT_LEN 16 // includes the 13-byte GIP motor and Guide packets
 #define RINGBUF_SIZE  10
 #define XPAD_DEVICES_PATH "/dev_hdd0/plugins/ps3xpad/xpad_devices.txt"
 #define XPAD_REMAP_PATH "/dev_hdd0/plugins/ps3xpad/xpad_remap.txt"
@@ -207,6 +208,7 @@ static XPAD_INFO_t xpad_info[] = {
 	{0x3537, 0x1041, "GameSir Nova Lite (HID)"},
 	{0x3537, 0x2106, "GameSir receiver"},
 	{0x045e, 0x028e, "Xbox 360 / compatible XInput controller"},
+	{0x045e, 0x0b12, "Xbox Series (USB)"},
 	{0x046d, 0xc21d, "Logitech Gamepad F310"},
 	{0x046d, 0xc21e, "Logitech Gamepad F510"},
 	{0x046d, 0xc21f, "Logitech Gamepad F710"},
@@ -401,6 +403,7 @@ typedef struct xpad_unit {
   uint8_t fight_mode, fight_latched, seen_axes;
   int32_t insert_error;
   uint64_t last_error_log;
+  SeriesState series;
   NovaMap map;
   uint8_t ctrl[512];
 
@@ -2002,7 +2005,11 @@ static void data_transfer_done(int32_t result, int32_t count, void *arg) {
 
   if (result == CELL_OK) unit->failures = 0;
   else if (unit->failures < 5) unit->failures++;
-  if (queue && unit->nova) {
+  if (queue && unit->series.enabled) {
+    queue = series_input(&unit->series, input, count, translated);
+    input = translated;
+    count = sizeof(translated);
+  } else if (queue && unit->nova) {
     if (unit->pid == 0x1041) {
       queue = nova_decode(&unit->map, input, count, translated);
       input = translated;
@@ -2088,7 +2095,7 @@ static void data_transfer_done(int32_t result, int32_t count, void *arg) {
   vid = unit->vid;
   pid = unit->pid;
   if (!unit->closing) {
-    if (unit->nova ? unit->failures < 5 : result != 0x05) {
+    if ((unit->nova || unit->series.enabled) ? unit->failures < 5 : result != 0x05) {
       data_transfer(unit);
     }
   }
@@ -2214,6 +2221,16 @@ static void set_config_done(int32_t result, int32_t count, void *arg) {
   (void)count;
   xlog_dev("set_configuration completed for", unit->vid, unit->pid, result);
   if (unit->closing) {
+    unit_submit_end(unit);
+    return;
+  }
+  if (unit->series.enabled) {
+    if (result == CELL_OK) {
+      data_transfer(unit);
+      block(unit->rb_mutex);
+      unit->series.configured = 1;
+      unblock(unit->rb_mutex);
+    }
     unit_submit_end(unit);
     return;
   }
@@ -2505,11 +2522,23 @@ static void nova_request_rumble(XPAD_UNIT_t *unit, uint8_t left, uint8_t right) 
   unblock(unit->rb_mutex);
 }
 
+static int32_t series_rumble(XPAD_UNIT_t *unit, uint8_t left, uint8_t right) {
+  SeriesState *s = &unit->series;
+  block(unit->rb_mutex);
+  if (s->left != left || s->right != right) s->dirty = 1;
+  s->left = left;
+  s->right = right;
+  s->stop_at = (left || right) ? time_now_usec() + 10000000ULL : 0;
+  unblock(unit->rb_mutex);
+  return CELL_OK;
+}
+
 static void nova_stop_all_rumble(void) {
   int i;
   block(xpad_mutex);
   for (i = 0; i < MAX_UNIT_NUM; i++) {
     XPAD_UNIT_t *unit = XPAD.units[i];
+    if (unit && unit->series.enabled) series_rumble(unit, 0, 0);
     if (unit && unit->nova && unit->pid == 0x1040)
       nova_request_rumble(unit, 0, 0);
   }
@@ -2864,16 +2893,19 @@ static void nova_refresh_ports(void) {
   block(xpad_mutex);
   for (i = 0; i < MAX_XPAD_NUM; i++) {
     XPAD_UNIT_t *unit = XPAD.pad_unit[i];
-    if (unit && unit->nova && handle[i] >= 0) {
+    if (unit && (unit->nova || unit->series.enabled) && handle[i] >= 0) {
       uint32_t mode = CELL_PAD_LDD_INSERT_DATA_INTO_GAME_MODE_ON;
       int port = cellPadLddGetPortNo(handle[i]);
       sys_pad_dbg_ldd_set_data_insert_mode(handle[i], 0x100, &mode, 4);
       unit->seen_axes = 0;
       if (port >= 0 && port < CELL_PAD_MAX_PORT_NUM) {
-        if (unit->last_port != port) nova_request_rumble(unit, 0, 0);
+        if (unit->last_port != port) {
+          if (unit->series.enabled) series_rumble(unit, 0, 0);
+          else nova_request_rumble(unit, 0, 0);
+        }
         unit->last_port = port;
-        xlog_code("Nova restored port", port + 1);
-        xlog_code("Nova port settings result", cellPadSetPortSetting(port,
+        xlog_code(unit->series.enabled ? "Xbox Series restored port" : "Nova restored port", port + 1);
+        xlog_code(unit->series.enabled ? "Xbox Series port settings result" : "Nova port settings result", cellPadSetPortSetting(port,
                     CELL_PAD_SETTING_PRESS_ON | CELL_PAD_SETTING_SENSOR_ON));
       } else xlog_code("Nova port query failed", port);
     }
@@ -3276,6 +3308,13 @@ void usb_done_cb(int32_t result, int32_t count, void *arg) {
   // LED/rumble out-transfer finished; unit->out_data is free again
   block(unit->rb_mutex);
   unit->out_busy = 0;
+  if (unit->series.enabled && result != CELL_OK && !unit->closing) {
+    if (unit->out_data[0] == 9) {
+      unit->series.dirty = 1;
+      unit->series.next = time_now_usec() + 50000;
+    }
+    if (unit->dbg_err_count++ < 5) xlog_code("Xbox Series USB output failed", result);
+  }
   if (unit->nova && result != CELL_OK && !unit->closing) {
     unit->nova_rumble_dirty = 1;
     if (unit->dbg_err_count < 5) {
@@ -3318,6 +3357,28 @@ static int32_t write_xpad(XPAD_UNIT_t *unit, uint8_t *data, int32_t len) {
     }
   }
   return(r);
+}
+
+/* Called with xpad_mutex held. Only this worker writes to a GIP OUT pipe. */
+static void series_poll(XPAD_UNIT_t *unit, uint64_t now) {
+  uint8_t packet[13];
+  int n;
+  block(unit->rb_mutex);
+  n = unit->closing || unit->out_busy ? 0 : series_next(&unit->series, now, packet);
+  unblock(unit->rb_mutex);
+  if (!n) return;
+  if (write_xpad(unit, packet, n) != CELL_OK) {
+    block(unit->rb_mutex);
+    if (packet[0] == 9) unit->series.dirty = 1;
+    unit->series.next = now + 50000;
+    unblock(unit->rb_mutex);
+  } else if (packet[0] == 5) {
+    xlog("Xbox Series: sent wired startup");
+  } else if (packet[0] == 9 && unit->series.motor_logs < 12) {
+    ++unit->series.motor_logs;
+    xlog_code("Xbox Series motors (port/left/right)",
+              ((unit->last_port + 1) << 16) | (packet[8] << 8) | packet[9]);
+  }
 }
 
 // on-screen connect/disconnect feedback so users can tell at a glance
@@ -3408,7 +3469,7 @@ static int32_t xpad_attach(int32_t dev_id) {
   UsbInterfaceDescriptor *ifd, *cur_if = NULL, *xin_if = NULL, *first_if = NULL;
   UsbEndpointDescriptor *ed, *ep_in = NULL, *ep_out = NULL, *first_in = NULL, *first_out = NULL;
   XPAD_UNIT_t *unit;
-  int nova;
+  int nova, series;
 
   UsbDeviceDescriptor *ddesc;
   uint16_t idVendor = 0, idProduct = 0;
@@ -3417,6 +3478,7 @@ static int32_t xpad_attach(int32_t dev_id) {
     idVendor = SWAP16(ddesc->idVendor);
     idProduct = SWAP16(ddesc->idProduct);
   }
+  series = idVendor == 0x045e && idProduct == 0x0b12;
   nova = idVendor == 0x3537 && (idProduct == 0x1040 || idProduct == 0x1041 || idProduct == 0x2106);
   xlog_dev("attach starting for", idVendor, idProduct, 0);
   if ((cdesc = (UsbConfigurationDescriptor *) cellUsbdScanStaticDescriptor(dev_id, NULL, USB_DESCRIPTOR_TYPE_CONFIGURATION)) == NULL) {
@@ -3435,8 +3497,10 @@ static int32_t xpad_attach(int32_t dev_id) {
           (ifd->bInterfaceClass == 3 && ifd->bInterfaceProtocol == 0))) {
         first_if = ifd;
       }
-      if (xin_if == NULL &&
-          ifd->bInterfaceClass == 0xFF && USB_IF_SUBCLASS(ifd) == 0x5D && ifd->bInterfaceProtocol == 0x01) {
+      if (xin_if == NULL && (series ?
+          series_interface(ifd->bInterfaceNumber, ifd->bAlternateSetting,
+                           ifd->bInterfaceClass, USB_IF_SUBCLASS(ifd), ifd->bInterfaceProtocol) :
+          (ifd->bInterfaceClass == 0xFF && USB_IF_SUBCLASS(ifd) == 0x5D && ifd->bInterfaceProtocol == 0x01))) {
         xin_if = ifd;
       }
       cur_if = ifd;
@@ -3461,6 +3525,10 @@ static int32_t xpad_attach(int32_t dev_id) {
       }
     }
   }
+  if (series && (!xin_if || !ep_in || !ep_out || SWAP16(ep_out->wMaxPacketSize) < 13)) {
+    xlog("Xbox Series: missing GIP data interface or interrupt endpoints");
+    return CELL_USBD_ATTACH_FAILED;
+  }
   if (xin_if == NULL || ep_in == NULL) {
     if (nova && idProduct == 0x1040) {
       xlog("Nova: missing XInput interface");
@@ -3475,6 +3543,7 @@ static int32_t xpad_attach(int32_t dev_id) {
     return(CELL_USBD_ATTACH_FAILED);
   }
   payload = SWAP16(ep_in->wMaxPacketSize);
+  if (series && (payload < 18 || payload > MAX_XPAD_PAYLOAD)) return CELL_USBD_ATTACH_FAILED;
   if (nova && (payload < 1 || payload > MAX_XPAD_PAYLOAD)) return CELL_USBD_ATTACH_FAILED;
   {
     char dbg[128], *m = dbg;
@@ -3500,6 +3569,11 @@ static int32_t xpad_attach(int32_t dev_id) {
     return(CELL_USBD_ATTACH_FAILED);
   }
   unit->nova = nova;
+  if (series) {
+    unit->series.enabled = 1;
+    unit->set_led = NULL;
+    unit->set_rumble = series_rumble;
+  }
   unit->vid = idVendor;
   unit->pid = idProduct;
   unit->name = find_device_name(idVendor, idProduct);
@@ -3563,7 +3637,7 @@ static int32_t xpad_attach(int32_t dev_id) {
     xlog("attach: no interrupt-OUT endpoint; continuing input-only");
   }
 
-  if (nova) {
+  if (nova || series) {
     int32_t r = cellUsbdSetPrivateData(dev_id, unit);
     if (r == CELL_OK && unit_submit_begin(unit)) {
       r = cellUsbdSetConfiguration(unit->c_pipe, cdesc->bConfigurationValue, set_config_done, unit);
@@ -3571,7 +3645,7 @@ static int32_t xpad_attach(int32_t dev_id) {
       unit_submit_end(unit);
       cellUsbdSetPrivateData(dev_id, NULL);
     }
-    xlog_code("Nova configuration submit failed", r);
+    xlog_code(series ? "Xbox Series configuration submit failed" : "Nova configuration submit failed", r);
     unit_release(unit);
     return CELL_USBD_ATTACH_FAILED;
   }
@@ -3787,6 +3861,8 @@ static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data) {
   unsigned char *p;
   unsigned char *xpadbuf;
   int32_t have_report = 0;
+  uint64_t now = 0;
+  int stats = 0;
   XBOX360_IN_REPORT *report;
 
   p = (unsigned char *)data;
@@ -3824,23 +3900,60 @@ static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data) {
     unit->rp = unit->wp;
     unit->rblen = 0;
   }
+  if (unit->series.enabled) {
+    SeriesState *s = &unit->series;
+    now = time_now_usec();
+    if (unit->closing || unit->failures) {
+      s->refresh_due = 0;
+      have_report = 0;
+    } else if (have_report) {
+      s->refresh_due = now + 8000;
+      s->refresh_until = now + 250000;
+      ++s->fresh_count;
+    } else if (unit->number >= 0 && s->valid && s->refresh_due &&
+               now >= s->refresh_due && now < s->refresh_until) {
+      // Reuse only the latest physical state. Merged short press edges
+      // and trigger peaks in the worker's previous output must not repeat.
+      memcpy(p, s->last, sizeof(s->last));
+      s->refresh_due = now + 8000;
+      ++s->refresh_count;
+      have_report = 1;
+    }
+    if (s->stats_logs < 12 && have_report) {
+      if (!s->stats_due) s->stats_due = now + 5000000;
+      if (now >= s->stats_due) {
+        stats = ((uint32_t)s->fresh_count << 16) | s->refresh_count;
+        s->fresh_count = s->refresh_count = 0;
+        ++s->stats_logs;
+        s->stats_due = now + 5000000;
+      }
+    }
+  }
   unblock(unit->rb_mutex);
 
   // parse outside the ring-buffer lock so USB completion callbacks
   // are never blocked on cellPadLddDataInsert()
   // Called with xpad_mutex held. Wait for actual gameplay data.
-  if (have_report && unit->nova && unit->number < 0) {
+  if (have_report && (unit->nova || unit->series.enabled) && unit->number < 0) {
     int32_t r = register_ldd_controller(unit);
     if (r != CELL_PAD_OK) {
       unregister_ldd_controller(unit);
-      xlog_code("Nova LDD registration failed", r);
+      xlog_code(unit->series.enabled ? "Xbox Series LDD registration failed" : "Nova LDD registration failed", r);
       return -1;
     }
-    xlog("Nova valid input, virtual pad registered");
+    xlog(unit->series.enabled ? "Xbox Series valid input, virtual pad registered" : "Nova valid input, virtual pad registered");
     notify_pad_connected(unit);
   }
   if (have_report && unit->number >= 0 && handle[unit->number] >= 0) {
     int32_t r = xpad_read_report(unit->number, p);
+    if (stats) xlog_code("Xbox Series fresh/refresh counts", stats);
+    if (unit->series.enabled && r != unit->insert_error) {
+      unit->insert_error = r;
+      if (now - unit->last_error_log > 1000000ULL) {
+        unit->last_error_log = now;
+        xlog_code("Xbox Series insertion status", r);
+      }
+    }
     if (unit->nova && r != unit->insert_error) {
       uint64_t now = time_now_usec();
       unit->insert_error = r;
@@ -3854,9 +3967,9 @@ static int32_t xpad_read_input(XPAD_UNIT_t *unit, void *data) {
         }
       }
     }
-    if (unit->nova && !unit->insert_logged) {
+    if ((unit->nova || unit->series.enabled) && !unit->insert_logged) {
       unit->insert_logged = 1;
-      xlog_code("Nova first cellPadLddDataInsert", r);
+      xlog_code(unit->series.enabled ? "Xbox Series first cellPadLddDataInsert" : "Nova first cellPadLddDataInsert", r);
     }
   }
   return(0);
@@ -4533,6 +4646,7 @@ static int32_t check_pad_status(void) {
         if ((unit = XPAD.units[i]) != NULL && unit->number >= 0 && handle[unit->number] >= 0) {
           port = cellPadLddGetPortNo(handle[unit->number]);
           if (port >= 0 && port != unit->last_port) {
+            if (unit->series.enabled) series_rumble(unit, 0, 0);
             if (unit->nova) nova_request_rumble(unit, 0, 0);
             unit->last_port = port;
             if (unit->nova) xlog_code("Nova changed port", port + 1);
@@ -4814,7 +4928,7 @@ static void xpadd_thread(uint64_t arg) {
     sys_ppu_thread_exit(0);
     return;
   }
-  show_msg((char *)"XPAD Nova R12 loaded");
+  show_msg((char *)"XPAD Nova R15 loaded");
   xlog_code("USB init OK, entering poll loop; conflicts skipped", reg_conflicts);
   if (extra_count > 0 || extra_skipped > 0) {
     char msg[96], *m;
@@ -4855,7 +4969,7 @@ static void xpadd_thread(uint64_t arg) {
   xlog("HEN-safe VSH remapper active; no DEX/game-process hook is used");
 #endif
 #if XPAD_MANUAL_GAME_LOADER
-  xlog("XPAD Nova R12 manual loader armed: SELECT+L3+R3 full R11, SELECT+L3+R1 rumble only (0.8s)");
+  xlog("XPAD Nova R15 manual loader armed: SELECT+L3+R3 full R11, SELECT+L3+R1 rumble only (0.8s)");
 #endif
   if (sys_ppu_thread_create(&viewer_thread_id, viewer_network_thread, NULL, 1000,
                             0x10000, SYS_PPU_THREAD_CREATE_JOINABLE,
@@ -4890,6 +5004,7 @@ static void xpadd_thread(uint64_t arg) {
     for (i = 0; i < MAX_UNIT_NUM; i++) {
       if ((unit = XPAD.units[i]) != NULL) {
         unit->read_input(unit, xpad_data);
+        if (unit->series.enabled) series_poll(unit, time_now_usec());
         if (unit->nova) nova_poll_rumble(unit, time_now_usec());
       }
     }
